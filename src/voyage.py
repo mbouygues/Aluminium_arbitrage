@@ -42,7 +42,7 @@ def laytime(waiting_days, terms="SHINC", **changes):
     working = p["cargo"] / p["load_rate"] + p["cargo"] / p["discharge_rate"]
     counted = 6 / 7 if terms == "SHEX" else 1.0
     used = (max(waiting_days - p["turn_hours"] / 24, 0) + working) * counted
-    allowed = working  # the charter party allows the time the agreed rates take
+    allowed = working
     owed = (used - allowed) * (p["demurrage"] if used > allowed else p["despatch"])
     return pd.Series({"allowed_days": allowed, "used_days": used, "demurrage_usd": owed,
                       "per_tonne": owed / p["cargo"]})

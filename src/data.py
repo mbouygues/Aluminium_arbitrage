@@ -41,9 +41,12 @@ def series(name):
     df = sql.query(f"SELECT obs_date AS {name}_date, value AS {name} FROM prices "
                    f"WHERE series = '{name}' ORDER BY obs_date")
     published = df[f"{name}_date"]
-    if name in ("rate", "eurusd"):
-        # the New York Fed and the Fed's H.10 print a day's number the next business day
+    if name == "rate":
+        # published the next business day
         published = published.shift(-1).fillna(published + pd.offsets.BDay(1))
+    if name == "eurusd":
+        # H.10 is weekly: published the Monday after
+        published = published + pd.offsets.Week(weekday=0)
     df[f"{name}_utc"] = to_utc(published, c.CLOSE[name])
     return df
 
@@ -67,10 +70,10 @@ def prompts(trade_date, business_days):
 
     target = trade_date + pd.DateOffset(months=c.PROMPT_MONTHS)
     day = target.to_numpy().astype("datetime64[D]")
-    # not a business day: the next one, or the one before if the next has left the month
+    # next business day, or the one before if that leaves the month
     prompt = np.busday_offset(day, 0, roll="modifiedfollowing", holidays=closed)
     before = np.busday_offset(day, 0, roll="backward", holidays=closed)
-    # a Saturday after an open Friday, Good Friday and a weekday Christmas Day go back instead
+    # Saturday, Good Friday and Christmas go back
     saturday = (target.dt.dayofweek == 5) & ~(target - pd.Timedelta(days=1)).isin(holidays)
     good_friday = (target.dt.dayofweek == 4) & target.dt.month.isin([3, 4]) & target.isin(holidays)
     christmas = ((target.dt.month == 12) & (target.dt.day == 25)
@@ -85,7 +88,6 @@ def market():
     cash = series("cash")
     three_month = series("three_month")
 
-    # the two official prices are one print: both from the row's own trade date, or no row
     df = cash.merge(three_month, left_on="cash_date", right_on="three_month_date")
     df = df.rename(columns={"cash_date": "trade_date", "cash_utc": "price_utc"})
     df = df[["trade_date", "cash", "three_month", "price_utc"]]
@@ -97,7 +99,7 @@ def market():
     for name in ("rate", "eurusd"):
         df = pd.merge_asof(df, series(name), left_on="asof_utc", right_on=f"{name}_utc",
                            direction="backward", tolerance=pd.Timedelta(c.TOLERANCE))
-    return df.dropna()  # a leg missing, or older than the tolerance, drops the row
+    return df.dropna()
 
 
 def traffic():
@@ -108,7 +110,7 @@ def traffic():
     df["date"] = pd.to_datetime(df["date"])
     df = df.pivot(index="date", columns="portname", values="transits").sort_index()
     share = df.rolling("7D").mean() / df.loc["2019"].mean()
-    # the week to Sunday comes out on the Tuesday after it
+    # week to Sunday, released the Tuesday after
     share["published"] = share.index + pd.to_timedelta(8 - share.index.dayofweek, unit="D")
     share = share.reset_index().melt(id_vars=["date", "published"], var_name="portname",
                                      value_name="share")
@@ -134,8 +136,8 @@ def align(origin, destination, variant):
                   f"AND destination = '{destination}' AND variant = '{variant}'").iloc[0]
     df = market()
 
-    # the metal arrives after the days at sea and on land, and is sold on that month's premium
-    transit = int(np.ceil(r["sea_days"] + r["land_days"]))  # whole days
+    # sold on the premium of the arrival month
+    transit = int(np.ceil(r["sea_days"] + r["land_days"]))
     df["arrival"] = df["trade_date"] + pd.Timedelta(days=transit)
     df["delivery_month"] = df["arrival"].dt.to_period("M").dt.to_timestamp()
     legs = {"premium": c.PREMIUMS[destination]}
@@ -147,16 +149,15 @@ def align(origin, destination, variant):
                            left_by="delivery_month", right_by=f"{leg}_delivery_month",
                            direction="backward", tolerance=pd.Timedelta(c.TOLERANCE))
         df = df.drop(columns=f"{leg}_delivery_month")
-    df = df.dropna()  # a premium missing, or older than the tolerance, drops the row
+    df = df.dropna()
 
     df["us_tariff"] = tariff(df, c.ORIGINS[origin]["tariff"])
-    # the latest CBAM price published by the trade date; none before April 2026
+    # none before April 2026
     cbam = sql.query("SELECT published AS cbam_published, eur_per_tco2 AS cbam_price "
                      "FROM cbam_price ORDER BY published")
     df = pd.merge_asof(df, cbam, left_on="trade_date", right_on="cbam_published",
                        tolerance=pd.Timedelta(c.CBAM_TOLERANCE))
-    # carrier war surcharges in USD per box, on Gulf cargo and on a Red Sea transit: in force
-    # until the file records the next change
+    # war surcharges, USD per box
     war = sql.query("SELECT effective, area, usd_per_teu FROM war_surcharges ORDER BY effective")
     for area, applies in (("gulf", origin == "gulf"), ("red_sea", "babalmandab" in r["passages"])):
         w = war[war["area"] == area].drop(columns="area")
@@ -164,8 +165,7 @@ def align(origin, destination, variant):
                            left_on="trade_date", right_on="effective").drop(columns="effective")
         df[f"war_{area}"] = df[f"war_{area}"] * applies
 
-    # the traffic at each passage as published by the anchor, against its 2019 average: the
-    # route's is that of its most disrupted passage, and Bab el-Mandeb's sets the route rule
+    # traffic vs 2019: the route takes its worst passage
     share = traffic()
     names = [c.PASSAGES[p] for p in r["passages"].split(",") if p in c.PASSAGES]
     shares = pd.DataFrame(index=df.index)
@@ -176,9 +176,10 @@ def align(origin, destination, variant):
                                tolerance=pd.Timedelta(c.PORTWATCH_TOLERANCE))
         shares[name] = joined["share"].to_numpy()
     df["bab_el_mandeb"] = shares[c.PASSAGES["babalmandab"]]
-    df["traffic"] = shares[names].min(axis=1)  # none before PortWatch starts, in 2019
+    df["traffic"] = shares[names].min(axis=1)
 
-    legs_date = df[["rate_date", "eurusd_date"] + [f"{leg}_trade_date" for leg in legs]]
+    # the weekly euro is left out
+    legs_date = df[["rate_date"] + [f"{leg}_trade_date" for leg in legs]]
     df["staleness_days"] = (df["trade_date"] - legs_date.min(axis=1)).dt.days
     return df.set_index("trade_date")
 

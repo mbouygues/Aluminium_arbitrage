@@ -50,7 +50,7 @@ def build():
                              "distance_nm": 0.0, "passages": "", "land_usd": c.QUEBEC_LAND[0],
                              "land_days": c.QUEBEC_LAND[1]})
                 continue
-            # by sea to the nearer port when there are two, Baltimore or New Orleans
+            # nearer of Baltimore and New Orleans
             end = min(ports, key=lambda port: leg(o["port"], port)["distance_nm"])
             voyage = leg(o["port"], end)
             land = c.US_PORT_LAND if destination == "midwest" else (0, 0)

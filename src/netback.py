@@ -58,7 +58,7 @@ def netback(origin, destination, variant, df, **changes):
     out["freight_sea"] = r["freight_sea"] * p["freight_scale"]
     out["freight_land"] = r["land_usd"] * p["land_scale"]
     out["handling"] = p["handling"] if destination == "rotterdam" else 0.0
-    out["war"] = (df["war_gulf"] + df["war_red_sea"]) / p["tonnes_per_box"]  # per box, per t
+    out["war"] = (df["war_gulf"] + df["war_red_sea"]) / p["tonnes_per_box"]
     out["insurance"] = df["cash"] * p["insurance_rate"]
     rate = df["rate"] / 100 + p["funding_spread"]
     out["funding"] = df["cash"] * rate * (transit + p["port_days"]) / 360
@@ -71,21 +71,24 @@ def netback(origin, destination, variant, df, **changes):
 
     if destination == "midwest":
         t = df["us_tariff"] if p["us_tariff"] is None else p["us_tariff"]
-        fob = (df["cash"] + out["premium"] - shipping) / (1 + t)  # customs value: no freight
+        fob = (df["cash"] + out["premium"] - shipping) / (1 + t)
         out["us_duty"] = t * fob
     if destination == "rotterdam":
-        # certificates per tonne: default emissions marked up, less the free allocation EU
-        # smelters keep; nothing before 2026
         year = df["arrival"].dt.year
         markup = year.map(c.CBAM_MARKUP) if p["cbam_markup"] is None else p["cbam_markup"]
         certificates = (p["emissions"] * (1 + markup)
                         - p["cbam_benchmark"] * year.map(c.CBAM_FACTOR)).clip(lower=0)
         cbam = (certificates * df["cbam_price"] * df["eurusd"]).where(year >= 2026, 0.0)
-        free = c.ORIGINS[origin]["eu_free"]  # EEA or CETA: no duty
+        if c.ORIGINS[origin]["cbam"] == 0:
+            # EEA: outside CBAM
+            cbam = pd.Series(0.0, index=df.index)
+        free = c.ORIGINS[origin]["eu_free"]
         duty = p["eu_duty"] * (df["cash"] + df["premium_du_settle"]) * (not free)
         paid = out["premium"] - duty - cbam - shipping
         unpaid = df["premium_du_settle"] - shipping
-        out["duty_paid"] = paid > unpaid  # False when CBAM cannot be priced yet
+        out["duty_paid"] = paid > unpaid
+        out["duty_paid_netback"] = paid
+        out["duty_unpaid_netback"] = unpaid
         out["premium"] = out["premium"].where(out["duty_paid"], df["premium_du_settle"])
         out["eu_duty"] = duty.where(out["duty_paid"], 0.0)
         out["cbam"] = cbam.where(out["duty_paid"], 0.0)
@@ -100,14 +103,14 @@ def route(origin, destination, **changes):
     the threshold, the direct voyage otherwise and before PortWatch starts."""
     variants = sql.query(f"SELECT variant FROM routes WHERE origin = '{origin}' "
                          f"AND destination = '{destination}'")["variant"].tolist()
-    first = "direct" if "detour" in variants else variants[0]  # Quebec's rail to the Midwest
+    first = "direct" if "detour" in variants else variants[0]  # Quebec: rail
     df = data.dataset(origin, destination, first)
     out = netback(origin, destination, first, df, **changes)
     out["variant"] = first
     if "detour" in variants:
         detour = netback(origin, destination, "detour",
                          data.dataset(origin, destination, "detour"), **changes)
-        closed = df["bab_el_mandeb"] < c.CAPE_THRESHOLD  # False before 2019: no data, Red Sea open
+        closed = df["bab_el_mandeb"] < c.CAPE_THRESHOLD  # False before 2019
         out = out.where(~closed, detour.reindex(out.index))
         out["variant"] = np.where(closed, "detour", "direct")
     return out
@@ -134,9 +137,11 @@ def tipping(netbacks, date):
     rows = []
     for origin in c.ORIGINS:
         nb = netbacks[(netbacks["origin"] == origin) & (netbacks["trade_date"] == date)]
+        variant = nb.set_index("destination")["variant"]
         nb = nb.set_index("destination")["netback"]
-        mw = data.dataset(origin, "midwest", "rail" if origin == "quebec" else "direct").loc[date]
-        jp = data.dataset(origin, "japan", "direct").loc[date]
+        # the variant the rule picked, detour included
+        mw = data.dataset(origin, "midwest", variant["midwest"]).loc[date]
+        jp = data.dataset(origin, "japan", variant["japan"]).loc[date]
         gap_mw = nb.drop("midwest").max() - nb["midwest"]
         gap_jp = nb.drop("japan").max() - nb["japan"]
         rows.append({"origin": origin, "best": nb.idxmax(),

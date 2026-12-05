@@ -34,7 +34,7 @@ HAND = {"policy/tariffs.csv": "tariffs", "policy/cbam_price.csv": "cbam_price",
 
 def query(sql):
     with duckdb.connect(c.DB, read_only=True) as con:
-        con.execute("SET TimeZone = 'UTC'")  # instants read back in UTC on any machine
+        con.execute("SET TimeZone = 'UTC'")
         return con.sql(sql).df()
 
 
@@ -64,7 +64,7 @@ def prices(con):
     before = con.sql("SELECT COUNT(*) FROM raw_prices").fetchone()[0]
     files = sorted(c.DATA.glob("lme/*.csv")) + sorted(c.DATA.glob("fred/*.csv"))
     for path in files + sorted(c.DATA.glob("premiums/*.csv")):
-        # one row per column and date; a cell the source left empty is no row
+        # empty cells are not loaded
         con.execute(f"""
             INSERT INTO raw_prices
             SELECT ?, series, date, value, ?
@@ -74,7 +74,7 @@ def prices(con):
     after = con.sql("SELECT COUNT(*) FROM raw_prices").fetchone()[0]
     print(f"{after - before:,} rows added to raw_prices, {after:,} in total")
 
-    # the one row Westmetall dates on a Saturday is a copy of the Friday before
+    # Westmetall's Saturday rows copy the Friday
     con.execute("""
         CREATE OR REPLACE VIEW prices AS
         SELECT series, obs_date, value,
@@ -82,7 +82,7 @@ def prices(con):
                            WHEN 'stock' THEN 't' ELSE 'USD/t' END AS unit
         FROM raw_prices
         WHERE file NOT LIKE 'premiums/%' AND isodow(obs_date) < 6""")
-    # the contract is the file name; its last five characters are the month code and the year
+    # AUPZ2026 -> AUP, December 2026
     con.execute(f"""
         CREATE OR REPLACE VIEW futures AS
         SELECT left(contract, length(contract) - 5) AS product, contract,
@@ -116,7 +116,7 @@ def flows(con):
             FROM read_csv('{path}', types = {{'partnerCode': 'VARCHAR'}})
             ON CONFLICT DO NOTHING""", [path.name, stamp(path)])
     path = c.DATA / "flows" / "comext_eu_imports.csv"
-    # Comext counts in 100 kg and dates its last update dd/mm/yy
+    # Comext: 100 kg, dates dd/mm/yy
     con.execute(f"""
         INSERT INTO raw_flows
         SELECT ?, partner, strptime(TIME_PERIOD, '%Y-%m'), OBS_VALUE / 10,
@@ -126,7 +126,6 @@ def flows(con):
     after = con.sql("SELECT COUNT(*) FROM raw_flows").fetchone()[0]
     print(f"{after - before:,} rows added to raw_flows, {after:,} in total")
 
-    # the reporter is the file: who declared the trade, and which way it went
     con.execute("""
         CREATE OR REPLACE VIEW flows AS
         SELECT CASE file WHEN 'comtrade_us_imports.csv' THEN 'midwest'

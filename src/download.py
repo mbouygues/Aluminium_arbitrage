@@ -33,24 +33,20 @@ from src import config as c
 
 CURL = ["curl", "-sS", "-L", "--retry", "3", "--max-time", "300"]
 WESTMETALL = "https://www.westmetall.com/en/markdaten.php?action=table&field=LME_Al_cash&year="
-FIRST_YEAR = 2008  # the first year Westmetall serves
-# one table row: date, cash settlement, three-month, stock
+FIRST_YEAR = 2008
 ROW = (r'<td >(\d+\. \w+ \d{4})</td>\s*<td >(.*?)</td>\s*<td >(.*?)</td>\s*'
        r'<td class="last">(.*?)</td>')
-FRED = {"effr": ("EFFR", "rate"), "eurusd": ("DEXUSEU", "eurusd")}  # file -> series id, column
+FRED = {"effr": ("EFFR", "rate"), "eurusd": ("DEXUSEU", "eurusd")}
 
-FIRST_CONTRACT = "2016-01"  # the first contract month the panel can need
-MONTHS_AHEAD = 4            # the arrival month of the longest voyage is at most two months out
-BARS = 100                  # settles per contract, enough to reach back from any arrival month
+FIRST_CONTRACT = "2016-01"
+MONTHS_AHEAD = 4
+BARS = 100
 
-# UN Comtrade reporter and flow -> file and first month. The United States and Japan declare their
-# imports, Canada its exports, read for Quebec's turn to Europe in 2025 only. Release dates come
-# from Comtrade's data availability, one call per reporter.
+# Canada's exports from 2024 only, for Quebec's 2025 episode
 COMTRADE = {(842, "M"): ("comtrade_us_imports", c.FLOWS_START),
             (392, "M"): ("comtrade_japan_imports", c.FLOWS_START),
             (124, "X"): ("comtrade_canada_exports", "2024-01")}
 AVAILABILITY = "https://comtradeapi.un.org/public/v1/getDA/C/M/HS?reporterCode="
-# Eurostat Comext, EU-27 imports from the origins, in 100 kg
 COMEXT = ("https://ec.europa.eu/eurostat/api/comext/dissemination/sdmx/2.1/data/DS-045409/"
           "M.EU27_2020.IS+CA+AE+OM+IN+MY.7601.1.QUANTITY_IN_100KG?format=SDMX-CSV&startPeriod=")
 
@@ -65,7 +61,7 @@ def save(new, path):
     reported and not written."""
     if path.exists():
         old = pd.read_csv(path, index_col="date", parse_dates=True)
-        again = new.reindex(old.index)  # the dates fetched a second time
+        again = new.reindex(old.index)
         changed = (again.notna() & (again != old)).any(axis=1)
         if changed.any():
             print(f"{path.stem}: {changed.sum()} dates differ from the file, first print kept")
@@ -94,12 +90,12 @@ def lme():
     rows = []
     for year in range(first, pd.Timestamp.now().year + 1):
         rows += re.findall(ROW, get(WESTMETALL + str(year)).decode("utf-8", "ignore"))
-        time.sleep(1)  # a small site: one page a second
+        time.sleep(1)
     df = pd.DataFrame(rows, columns=["date", "cash", "three_month", "stock"])
     df["date"] = pd.to_datetime(df["date"], format="%d. %B %Y")
     df = df.set_index("date")
     for column in df:
-        # 3,150.50 becomes 3150.5; a cell the source leaves empty is printed "-"
+        # "-" is empty
         df[column] = pd.to_numeric(df[column].str.replace(",", ""), errors="coerce")
     save(df, path)
 
@@ -118,7 +114,7 @@ def fred():
 def premiums():
     """Daily settles of the four premium futures, one file per contract month. A contract that
     has expired and is already on file is not asked for again."""
-    os.environ["TZ"] = "UTC"  # tvDatafeed returns the stamps in the machine's local time
+    os.environ["TZ"] = "UTC"  # tvDatafeed stamps in local time
     time.tzset()
     tv = TvDatafeed()
     now = pd.Timestamp.now().to_period("M")
@@ -128,19 +124,18 @@ def premiums():
             path = c.DATA / "premiums" / f"{contract}.csv"
             if path.exists() and month < now - 1:
                 continue
-            for _ in range(3):  # the socket drops now and then
+            for _ in range(3):
                 bars = tv.get_hist(symbol=contract, exchange="COMEX", interval=Interval.in_daily,
                                    n_bars=BARS)
                 if bars is not None and not bars.empty:
                     break
-            if bars is None or bars.empty:  # never the continuous series: one file, one contract
+            if bars is None or bars.empty:
                 print(f"{contract}: nothing returned, skipped")
                 continue
-            # a daily bar is stamped at its session open, for CME the evening before: +6h lands
-            # it on its trade date, whatever the season
+            # bars are stamped at the open, the evening before: +6h
             settle = bars[["close"]].rename(columns={"close": "settle"})
             settle.index = (settle.index + pd.Timedelta(hours=6)).normalize().rename("date")
-            # today's bar may still be trading: its settle is left for the next run
+            # today's bar may still be trading
             save(settle[settle.index < pd.Timestamp.now(tz="America/New_York").normalize()
                         .tz_localize(None)], path)
 
@@ -154,7 +149,7 @@ def comtrade():
     for (reporter, flow), (name, first) in COMTRADE.items():
         path = c.DATA / "flows" / f"{name}.csv"
         answer = json.loads(get(AVAILABILITY + str(reporter)))
-        if "data" not in answer:  # out of quota: stop, the next run carries on
+        if "data" not in answer:  # out of quota
             print(f"{name}: stopped at the release dates, {answer.get('message')}")
             return
         releases = pd.DataFrame(answer["data"])
@@ -172,7 +167,7 @@ def comtrade():
                         breakdownMode="classic", includeDesc=True)
             try:
                 df = ct.getFinalData(key, **args) if key else ct.previewFinalData(**args)
-            except RuntimeError as error:  # out of quota: stop, the next run carries on
+            except RuntimeError as error:  # out of quota
                 print(f"{name}: stopped at {month['period']}, {error}")
                 return
             time.sleep(1)
@@ -192,7 +187,6 @@ def comext():
     df = pd.read_csv(io.BytesIO(get(COMEXT + c.FLOWS_START)))
     df["downloaded"] = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M:%S")
     append(df, c.DATA / "flows" / "comext_eu_imports.csv", ["partner", "TIME_PERIOD", "OBS_VALUE"])
-
 
 SOURCES = {"lme": lme, "fred": fred, "premiums": premiums, "comtrade": comtrade, "comext": comext}
 

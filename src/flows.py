@@ -64,7 +64,7 @@ def shares():
     out["tonnes"] = tonnes.sum(axis=1)
     out["published"] = published.reindex(out.index.get_level_values("period")).to_numpy()
     out.columns.name = None
-    return out.dropna()  # a month the origin shipped nothing to the three has no shares
+    return out.dropna()
 
 
 def signal(netbacks=None):
@@ -74,9 +74,12 @@ def signal(netbacks=None):
     df["period"] = df["trade_date"].dt.to_period("M").dt.to_timestamp()
     out = df.pivot_table(index=["origin", "period"], columns="destination", values="netback")
     out = out[list(c.DESTINATIONS)]
-    ranked = out.apply(lambda row: row.sort_values(ascending=False).to_numpy(), axis=1)
+    lead = []
+    for _, row in out.iterrows():
+        ranked = row.sort_values(ascending=False)
+        lead.append(ranked.iloc[0] - ranked.iloc[1])
     out["winner"] = out[list(c.DESTINATIONS)].idxmax(axis=1)
-    out["lead"] = ranked.str[0] - ranked.str[1]
+    out["lead"] = lead
     out.columns.name = None
     return out
 
