@@ -28,7 +28,7 @@ port; the curve is what the LME spread says the price loses while it travels, a 
 backwardation and a gain in contango:
 
     funding = LME x (rate + spread) x (sea_days + land_days + port_days) / 360
-    curve   = (LME cash - LME three-month) / days between the prompts x (sea_days + land_days)
+    curve   = (LME cash - LME three-month) / days between the prompts x (sea + land + port days)
 """
 
 import numpy as np
@@ -62,7 +62,7 @@ def netback(origin, destination, variant, df, **changes):
     out["insurance"] = df["cash"] * p["insurance_rate"]
     rate = df["rate"] / 100 + p["funding_spread"]
     out["funding"] = df["cash"] * rate * (transit + p["port_days"]) / 360
-    out["curve"] = (df["cash"] - df["three_month"]) / df["days"] * transit
+    out["curve"] = (df["cash"] - df["three_month"]) / df["days"] * (transit + p["port_days"])
     out["us_duty"] = 0.0
     out["eu_duty"] = 0.0
     out["cbam"] = 0.0

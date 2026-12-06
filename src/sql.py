@@ -61,7 +61,7 @@ def prices(con):
             ingested_at TIMESTAMP,   -- UTC, when the file was last downloaded
             PRIMARY KEY (file, series, obs_date)
         )""")
-    before = con.sql("SELECT COUNT(*) FROM raw_prices").fetchone()[0]
+    before = con.execute("SELECT COUNT(*) FROM raw_prices").fetchone()[0]
     files = sorted(c.DATA.glob("lme/*.csv")) + sorted(c.DATA.glob("fred/*.csv"))
     for path in files + sorted(c.DATA.glob("premiums/*.csv")):
         # empty cells are not loaded
@@ -71,7 +71,7 @@ def prices(con):
             FROM (UNPIVOT read_csv('{path}') ON COLUMNS(* EXCLUDE (date))
                   INTO NAME series VALUE value)
             ON CONFLICT DO NOTHING""", [f"{path.parent.name}/{path.name}", stamp(path)])
-    after = con.sql("SELECT COUNT(*) FROM raw_prices").fetchone()[0]
+    after = con.execute("SELECT COUNT(*) FROM raw_prices").fetchone()[0]
     print(f"{after - before:,} rows added to raw_prices, {after:,} in total")
 
     # Westmetall's Saturday rows copy the Friday
@@ -107,7 +107,7 @@ def flows(con):
             ingested_at TIMESTAMP,    -- UTC, when the file was last downloaded
             PRIMARY KEY (file, partner, period, released)
         )""")
-    before = con.sql("SELECT COUNT(*) FROM raw_flows").fetchone()[0]
+    before = con.execute("SELECT COUNT(*) FROM raw_flows").fetchone()[0]
     for path in sorted(c.DATA.glob("flows/comtrade_*.csv")):
         con.execute(f"""
             INSERT INTO raw_flows
@@ -123,7 +123,7 @@ def flows(con):
                strptime("LAST UPDATE", '%d/%m/%y %H:%M:%S'), NULL, ?
         FROM read_csv('{path}', all_varchar = true, types = {{'OBS_VALUE': 'DOUBLE'}})
         ON CONFLICT DO NOTHING""", [path.name, stamp(path)])
-    after = con.sql("SELECT COUNT(*) FROM raw_flows").fetchone()[0]
+    after = con.execute("SELECT COUNT(*) FROM raw_flows").fetchone()[0]
     print(f"{after - before:,} rows added to raw_flows, {after:,} in total")
 
     con.execute("""
@@ -147,7 +147,7 @@ def build():
             con.execute(f"CREATE OR REPLACE TABLE {table} AS "
                         f"SELECT *, ? AS ingested_at FROM read_csv('{c.DATA / file}')",
                         [stamp(c.DATA / file)])
-            print(f"{con.sql(f'SELECT COUNT(*) FROM {table}').fetchone()[0]:,} rows in {table}")
+            print(f"{con.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]:,} rows in {table}")
 
 
 if __name__ == "__main__":

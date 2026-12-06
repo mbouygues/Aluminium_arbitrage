@@ -1,15 +1,8 @@
 """The page's numbers checked against the model, on the database as it stands.
 
-    python -m pytest tests          # or: python tests/test_dashboard.py
-
-The netbacks shown are the ones src/netback.py computes; each build-up adds up to its netback;
-the best destination, its lead, the move since the previous trade date and the tipping point
-are the model's; Rotterdam takes the better of its two sales; every dated input is dated by its
-own observation, with ingestion kept apart; the map carries the routes the rule picked; the
-flows section shows flows.agreement's counts.
+    python -m pytest tests
 """
 
-import json
 import re
 import sys
 from pathlib import Path
@@ -18,13 +11,15 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src import config as c, dashboard, flows, netback, sql  # noqa: E402
+from src import config as c, dashboard, data, flows, netback, sql  # noqa: E402
 
 NB = sql.query("SELECT * FROM netbacks")
-T = dashboard.summary(NB)
-PAIRS = [(o, d) for o in c.ORIGINS for d in c.DESTINATIONS]
-STAMPS = sql.query("SELECT file, MAX(ingested_at) AS t FROM raw_prices "
-                   "GROUP BY file").set_index("file")["t"].to_dict()
+DATES = dashboard.trade_dates(NB)
+DATE, BEFORE = DATES[-1], DATES[-2]
+DEC = dashboard.decision(NB, DATE, BEFORE)
+PREM = dashboard.premiums(NB, DATE, BEFORE)
+REFRESHED = pd.Timestamp("2026-12-05 09:00", tz="UTC")
+HTML = dashboard.page(NB, REFRESHED)
 
 
 def test_stored_netbacks_are_the_model_s():
@@ -35,123 +30,90 @@ def test_stored_netbacks_are_the_model_s():
                                   check_exact=True)
 
 
-def test_fifteen_netbacks_of_the_latest_trade_date():
-    assert T["date"] == NB["trade_date"].max()
-    assert T["now"].shape == (5, 3) and T["now"].notna().all().all()
-    stored = NB[NB["trade_date"] == T["date"]].set_index(["origin", "destination"])["netback"]
-    for o, d in PAIRS:
-        assert T["now"].loc[o, d] == stored[(o, d)]
-
-
-def test_build_ups_add_up_to_the_netback():
-    for o, d in PAIRS:
-        info, lines = dashboard.stack(o, d, T["date"], STAMPS)
-        assert abs(sum(x["usd"] for x in lines) - T["now"].loc[o, d]) < 1e-6
-        assert lines[0]["key"] == "premium" and lines[0]["usd"] > 0
-        assert all(x["usd"] <= 0 for x in lines[1:] if x["key"] != "curve")
-        assert all(x["usd"] != 0 for x in lines if x["key"] != "curve")
-
-
 def test_best_destination_and_lead():
-    for o in c.ORIGINS:
-        row = T["now"].loc[o].sort_values(ascending=False)
-        assert T["best"][o] == row.index[0] and T["second"][o] == row.index[1]
-        assert abs(T["lead"][o] - (row.iloc[0] - row.iloc[1])) < 1e-9
+    now = dashboard.grid(NB, DATE)
+    for o, r in DEC.iterrows():
+        ranked = now.loc[o].sort_values(ascending=False)
+        assert r["best"] == ranked.index[0] and r["second"] == ranked.index[1]
+        assert abs(r["lead"] - (ranked.iloc[0] - ranked.iloc[1])) < 1e-9
 
 
-def test_largest_move_is_against_the_previous_trade_date():
-    complete = NB.groupby("trade_date")["netback"].count() == 15
-    assert T["before"] == complete[complete].index.sort_values()[-2]
-    change = (T["now"] - T["then"]).stack()
-    assert T["move"] == change[change.abs().idxmax()]
+def test_best_since_is_the_first_date_of_the_current_run():
+    for o, r in DEC.iterrows():
+        run = DATES[DATES >= r["best_since"]]
+        for d in run:
+            assert dashboard.grid(NB, d).loc[o].idxmax() == r["best"]
+        earlier = DATES[DATES < r["best_since"]]
+        if len(earlier):
+            assert dashboard.grid(NB, earlier[-1]).loc[o].idxmax() != r["best"]
 
 
-def test_tipping_point_is_the_model_s():
-    ladder = netback.tipping(NB, T["date"])
-    pd.testing.assert_frame_equal(T["ladder"], ladder)
-    assert T["nearest"] == (ladder["midwest_quoted"] - ladder["midwest_tipping"]).abs().idxmin()
+def test_freight_shock_moves_each_netback_by_its_freight():
+    # one dollar of freight costs one dollar, except in the Midwest where the duty takes t/(1+t)
+    base = NB[NB["trade_date"] == DATE].set_index(["origin", "destination"])
+    dear = netback.table(freight_scale=1.3)
+    dear = dear[dear["trade_date"] == DATE].set_index(["origin", "destination"])
+    for (o, d), r in base.iterrows():
+        t = data.dataset(o, d, r["variant"]).loc[DATE, "us_tariff"] if d == "midwest" else 0
+        expected = r["netback"] - 0.3 * r["freight_sea"] / (1 + t)
+        assert abs(dear.loc[(o, d), "netback"] - expected) < 1e-6
 
 
-def test_tipping_point_reads_the_premium_the_netback_used():
-    stored = NB[NB["trade_date"] == T["date"]].set_index(["origin", "destination"])["premium"]
-    for o in c.ORIGINS:
-        assert abs(T["ladder"].loc[o, "midwest_quoted"] * c.LB_PER_T / 100
-                   - stored[(o, "midwest")]) < 1e-6
-        assert abs(T["ladder"].loc[o, "japan_quoted"] - stored[(o, "japan")]) < 1e-9
+def test_tipping_points_are_the_model_s():
+    ladder = netback.tipping(NB, DATE)
+    for o, r in DEC.iterrows():
+        assert r["midwest_quoted"] == ladder.loc[o, "midwest_quoted"]
+        assert r["midwest_tipping"] == ladder.loc[o, "midwest_tipping"]
 
 
-def test_the_eea_pays_no_cbam():
-    iceland = NB[(NB["origin"] == "iceland") & (NB["destination"] == "rotterdam")]
-    assert (iceland["cbam"] == 0).all()
-    assert iceland["duty_paid_netback"].notna().all()
+def test_cost_stack_adds_up():
+    day_rows = NB[NB["trade_date"] == DATE]
+    costs = day_rows[dashboard.COSTS].sum(axis=1)
+    assert ((day_rows["premium"] - costs - day_rows["netback"]).abs() < 1e-6).all()
 
 
-def test_rotterdam_takes_the_better_sale():
-    rot = NB[(NB["destination"] == "rotterdam") & (NB["trade_date"] == T["date"])]
-    for _, r in rot.iterrows():
-        best = max(x for x in (r["duty_paid_netback"], r["duty_unpaid_netback"]) if pd.notna(x))
-        assert abs(r["netback"] - best) < 1e-9
+def test_flat_settles_are_counted_right():
+    for _, r in PREM.iterrows():
+        s = sql.query(f"SELECT trade_date, settle FROM futures WHERE contract = '{r['contract']}' "
+                      f"AND trade_date <= TIMESTAMP '{DATE:%Y-%m-%d}' ORDER BY trade_date")
+        run = s[s["trade_date"] >= r["flat_since"]]
+        assert len(run) == r["flat_settles"] and run["settle"].nunique() == 1
+        before = s[s["trade_date"] < r["flat_since"]]
+        assert before.empty or before["settle"].iloc[-1] != run["settle"].iloc[0]
 
 
-def test_observation_and_ingestion_dates_kept_apart():
-    for o, d in PAIRS:
-        _, lines = dashboard.stack(o, d, T["date"], STAMPS)
-        for x in lines:
-            assert x["source"]
-            if x["kind"] == "assumption":
-                assert x["as_of"] is None and x["updated"] is None
-            if x["kind"] in ("market", "policy"):
-                assert x["as_of"] is not None and pd.Timestamp(x["as_of"]) <= T["date"]
-            if x["kind"] == "market":
-                assert x["updated"] in STAMPS.values()
-        contract = lines[0]["detail"].split()[0]
-        assert lines[0]["updated"] == STAMPS[f"premiums/{contract}.csv"]
-
-HTML = dashboard.page(NB, pd.Timestamp("2026-11-24T08:00:00Z"))
-MAP = json.loads(re.search(r'<script id="map-data" type="application/json">(.*?)</script>',
-                           HTML, re.S).group(1).replace("<\\/", "</"))
+def test_marks_and_inversions_are_flagged():
+    for _, r in PREM[PREM["flat_settles"] >= dashboard.FLAT_SETTLES].iterrows():
+        assert f"{r['contract']} has settled at" in HTML
+    paid = PREM[PREM["product"] == "EDP"].set_index("month")["settle"]
+    unpaid = PREM[PREM["product"] == "AEP"].set_index("month")["settle"]
+    for month in paid.index.intersection(unpaid.index):
+        assert (paid[month] < unpaid[month]) == (f"Rotterdam {month:%b %Y}: duty-paid" in HTML)
 
 
-def test_map_carries_the_routes_the_rule_picked():
-    main = [f for f in MAP["routes"]["features"] if f["properties"]["leg"] in ("sea", "rail")]
-    assert len(main) == 15
-    picked = NB[NB["trade_date"] == T["date"]].set_index(["origin", "destination"])["variant"]
-    for f in main:
-        p = f["properties"]
-        variant = picked[(p["o"], p["dest"])]
-        assert p["variant"] == {"rail": "Rail", "direct": "Direct"}.get(variant, p["variant"])
-        assert variant != "detour" or p["variant"] in ("Cape detour", "Panama detour")
-        assert abs(p["netback"] - T["now"].loc[p["o"], p["dest"]]) < 0.05
-        assert p["best"] == (p["dest"] == T["best"][p["o"]])
-        if (p["o"], p["dest"]) == ("quebec", "midwest"):
-            assert p["leg"] == "rail" and p["schematic"]
-        g = f["geometry"]
-        parts = g["coordinates"] if g["type"] == "MultiLineString" else [g["coordinates"]]
-        for part in parts:
-            assert all(-180 <= lon <= 180 for lon, _ in part)
-            assert all(abs(a[0] - b[0]) < 180 for a, b in zip(part, part[1:]))
+def test_stale_portwatch_is_flagged():
+    late = dashboard.freshness(DATE, pd.Timestamp("2027-06-01")).set_index("input")
+    assert late.loc["Chokepoint transits", "stale"] and late.loc["CBAM certificate price", "stale"]
 
 
-def test_flows_section_shows_the_agreement_counts():
+def test_flows_table_shows_the_agreement_counts():
     table = flows.agreement(netbacks=NB.copy())
     for k in (1, 2, 3):
-        agree, n = int(table[f"agree_{k}"].sum()), int(table[f"agree_{k}"].count())
-        assert f"<b>{100 * agree / n:.1f}%</b> <span class='muted'>({agree}/{n})</span>" in HTML
-    assert "random 33.3%" in HTML
+        n = int(table[f"agree_{k}"].count())
+        rate = 100 * table[f"agree_{k}"].sum() / n
+        assert f"{rate:.0f}% <small>of {n}</small>" in HTML
 
 
-def test_page_order_and_refresh_note():
-    titles = ["Netback by origin and destination", "Route economics and netback build-up",
-              "Global aluminium trade routes", "Do the tonnes follow the netback?"]
-    places = [HTML.index(f"<h2>{x}</h2>") for x in titles]
-    assert places == sorted(places) and HTML.index('class="summary"') < places[0]
-    assert f"Primary aluminium netbacks, {dashboard.day(T['date'])}" in HTML
-    assert "Data refreshed <b>24 Nov 2026 08:00 UTC</b>" in HTML
-    assert "python src/dashboard.py" in HTML and "<button" not in HTML
+def test_page_is_one_static_file():
+    assert "<script" not in HTML and "<link" not in HTML
+    assert not re.search(r'(src|href)="http', HTML)
+    assert f"Primary aluminium netbacks, {dashboard.day(DATE)}" in HTML
+    assert "Data refreshed 05 Dec 2026 09:00 UTC" in HTML and "python src/dashboard.py" in HTML
+    for o in c.ORIGINS:
+        assert dashboard.NAMES[o] in HTML
 
 
-if __name__ == "__main__":
-    for name, test in list(globals().items()):
-        if name.startswith("test_"):
-            test()
-            print("ok", name)
+def test_routes_without_traffic_data_are_flagged():
+    for o, d in dashboard.blind(NB, DATE):
+        assert pd.isna(data.dataset(o, d, "direct").loc[DATE, "bab_el_mandeb"])
+        assert f"{dashboard.NAMES[o]} {dashboard.NAMES[d]}" in HTML

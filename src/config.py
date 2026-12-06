@@ -47,7 +47,7 @@ FUNDING_SPREAD = 0.011
 # IUMI cargo premiums / WTO goods trade, 2025: 0.092%
 INSURANCE_RATE = 0.001
 
-# cbam: default emissions tCO2e/t, IR (EU) 2026/1740; eu_free: EEA or CETA
+# cbam: default emissions tCO2e/t, IR (EU) 2025/2621 as corrected by 2026/1740; eu_free: EEA or CETA
 ORIGINS = {
     "quebec": {"port": (-66.361, 50.203), "tariff": "canada", "eu_free": True, "cbam": 1.960,
                "partners": {"CA": 124}},       # Sept-Iles
@@ -72,7 +72,7 @@ QUEBEC_LAND = (80, 7)
 US_PORT_LAND = (40, 10)
 HANDLING_ROTTERDAM = 20  # USD/t, assumed
 
-# Drewry WCI Shanghai-Rotterdam, scaled by distance, held flat
+# Drewry WCI Shanghai-Rotterdam, per mile round the Cape, held flat
 WCI_USD_PER_BOX = 3504
 WCI_DATE = "2026-11-12"
 WCI_LANE = [(121.90, 30.60), (4.442, 51.904)]  # Yangshan, Rotterdam
@@ -96,7 +96,7 @@ EU27 = [40, 56, 100, 191, 196, 203, 208, 233, 246, 251, 276, 300, 348, 372, 381,
 EU_DUTY = 0.03
 
 # certificates = emissions x (1 + markup) - benchmark x factor
-CBAM_MARKUP = {2026: 0.10, 2027: 0.20, 2028: 0.30}  # IR (EU) 2026/1740
+CBAM_MARKUP = {2026: 0.10, 2027: 0.20, 2028: 0.30}  # IR (EU) 2025/2621
 CBAM_FACTOR = {2026: 0.975, 2027: 0.95, 2028: 0.90, 2029: 0.775, 2030: 0.515, 2031: 0.39,
                2032: 0.265, 2033: 0.14}  # Directive 2003/87/EC art. 10a
 CBAM_BENCHMARK = 1.423  # IR (EU) 2025/2620, tCO2e/t

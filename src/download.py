@@ -118,7 +118,7 @@ def premiums():
     time.tzset()
     tv = TvDatafeed()
     now = pd.Timestamp.now().to_period("M")
-    for symbol in c.PREMIUMS.values():
+    for symbol in list(c.PREMIUMS.values()) + [c.DUTY_UNPAID]:
         for month in pd.period_range(FIRST_CONTRACT, now + MONTHS_AHEAD, freq="M"):
             contract = f"{symbol}{c.MONTH_CODES[month.month - 1]}{month.year}"
             path = c.DATA / "premiums" / f"{contract}.csv"

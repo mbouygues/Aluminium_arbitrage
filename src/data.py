@@ -14,8 +14,8 @@ one that came after the anchor. A price leg older than the tolerance drops the r
 being carried on.
 
 The metal is sold on the premium of the month it arrives: each premium leg is the contract of
-the arrival month, trade date plus the days at sea and on land. The rules that are not prices
-join on dates. A section 232 rate applies if it was proclaimed by the trade date and is in force
+the arrival month, trade date plus the days in port, at sea and on land. The rules that are not
+prices join on dates. A section 232 rate applies if it was proclaimed by the trade date and is in force
 on the arrival date. A war surcharge applies from its effective date, a CBAM price from the day
 the Commission publishes it. PortWatch publishes a week of transits every Tuesday: a day's count
 is readable from the Tuesday after its week.
@@ -136,8 +136,8 @@ def align(origin, destination, variant):
                   f"AND destination = '{destination}' AND variant = '{variant}'").iloc[0]
     df = market()
 
-    # sold on the premium of the arrival month
-    transit = int(np.ceil(r["sea_days"] + r["land_days"]))
+    # sold on the premium of the arrival month, port days included
+    transit = int(np.ceil(r["sea_days"] + r["land_days"] + c.PORT_DAYS))
     df["arrival"] = df["trade_date"] + pd.Timedelta(days=transit)
     df["delivery_month"] = df["arrival"].dt.to_period("M").dt.to_timestamp()
     legs = {"premium": c.PREMIUMS[destination]}

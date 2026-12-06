@@ -1,80 +1,66 @@
-"""The desk page, refreshed by one command from the repository root:
+"""The aluminium desk page. One command downloads the data, rebuilds the database, recomputes
+every netback and writes docs/index.html, a static page with no JavaScript:
 
     python src/dashboard.py
 
-It runs the existing pipeline, then writes docs/index.html:
-
-    1. the latest data, every source of src/download.py; a source that fails is named on the
-       page, and its files keep their last data
-    2. the database: the raw files loaded (sql.build), the routes and the point-in-time panel
-       (data.build)
-    3. the netbacks of every origin and destination on every trade date (netback.table)
-    4. the page, from those tables: the three lines of the day, the netback matrix, the fifteen
-       build-ups with the source and dates of every line, the routes for the map, and the check
-       on the tonnes (flows.agreement)
-
-Nothing here recomputes the economics. stack() lays out the cost stack the model stored, line by
-line, and the lines add up to its netback. The map is drawn in the browser by
-docs/assets/dashboard.js from the data written into the page; the style is
-docs/assets/dashboard.css.
-
-Two dates are never mixed. "As of" is the date of the number used: the settlement, the rate, the
-proclamation, the certificate price. "Last ingested" is when its file last reached the
-repository: for a downloaded file the time DuckDB stamped it, for a file kept by hand the last
-commit that changed it (its modification time if it has changes not committed yet). A fixed
-assumption of config.py is labelled as one and never dated.
+Every number comes from the model (src/netback.py) or the database: this file lays them out and
+flags what a trader should check before acting on them.
 """
 
 import html
-import json
+import io
 import subprocess
 import sys
 import traceback
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src import config as c, data, flows, netback, sql  # noqa: E402
 
+plt.switch_backend("agg")
+
 ORIGINS = list(c.ORIGINS)
 DESTINATIONS = list(c.DESTINATIONS)
 NAMES = {"quebec": "Quebec", "iceland": "Iceland", "gulf": "Gulf", "india": "India",
-         "malaysia": "Malaysia", "midwest": "US Midwest", "rotterdam": "Rotterdam",
-         "japan": "Japan"}
-PASSAGE_NAMES = {**c.PASSAGES, "sunda": "Sunda Strait"}
-# map position of each passage
-PASSAGE_POINTS = {"Suez Canal": (30.6, 32.35), "Bab el-Mandeb Strait": (12.6, 43.4),
-                  "Malacca Strait": (2.6, 101.2), "Panama Canal": (9.1, -79.7),
-                  "Gibraltar Strait": (35.95, -5.6), "Cape of Good Hope": (-34.36, 18.47),
-                  "Sunda Strait": (-6.0, 105.8), "Strait of Hormuz": (26.55, 56.45)}
-# days before a number is flagged stale
-STALE_DAYS = {"market": 5, "portwatch": 14, "cbam": 100}
+         "malaysia": "Malaysia", "midwest": "Midwest", "rotterdam": "Rotterdam", "japan": "Japan"}
+COLORS = {"midwest": "#1f5fa8", "rotterdam": "#c26a00", "japan": "#2e7d32"}
+COSTS = ["us_duty", "eu_duty", "cbam", "freight_sea", "freight_land", "handling", "war",
+         "insurance", "funding", "curve"]
+
+FREIGHT_SHOCK = 0.3   # as in notebook 02's sensitivities
+NEAR_TIPPING = 2.0    # US c/lb
+FLAT_SETTLES = 5      # a premium unchanged this many settles in a row is a mark
+STALE_DAYS = {"market": 4, "eurusd": 10, "trade": 120}  # days since the observation
 MINUS = "−"
 
 
 def num(x, digits=0, sign=False):
-    """A number with a true minus sign and thousands separators, and a plus when asked."""
+    """1,234 or −56, with a plus when asked; n/a for a missing value."""
     if x is None or pd.isna(x):
         return "n/a"
     text = f"{abs(x):,.{digits}f}"
     if round(x, digits) < 0:
         return MINUS + text
-    return ("+" if sign and round(x, digits) > 0 else "") + text
+    if sign and round(x, digits) > 0:
+        return "+" + text
+    return text
 
 
-def day(d, short=False):
-    """20 November 2026, or 20 Nov 2026."""
+def day(d):
+    """23 Nov 2026."""
     if d is None or pd.isna(d):
         return "n/a"
     d = pd.Timestamp(d)
-    return f"{d.day} {d:%b %Y}" if short else f"{d.day} {d:%B %Y}"
+    return f"{d.day} {d:%b %Y}"
 
 
 def committed(path):
     """When a file kept by hand last changed: its last commit, or its modification time if it
-    has changes not committed yet. None outside a git repository."""
+    has uncommitted changes."""
     try:
         dirty = subprocess.run(["git", "status", "--porcelain", "--", str(path)], cwd=c.ROOT,
                                capture_output=True, text=True, check=True).stdout.strip()
@@ -87,559 +73,485 @@ def committed(path):
     return pd.Timestamp(last).tz_convert("UTC").tz_localize(None)
 
 
-def stack(origin, destination, date, stamps):
-    """The netback of one route on one trade date as the model stored it, line by line: revenue
-    positive, costs negative, each line with its source, as-of date and last ingestion. stamps
-    maps each downloaded file to the time DuckDB stamped it."""
-    date = pd.Timestamp(date)
-    nb = sql.query(f"SELECT * FROM netbacks WHERE origin = '{origin}' "
-                   f"AND destination = '{destination}' "
-                   f"AND trade_date = TIMESTAMP '{date:%Y-%m-%d}'").iloc[0]
-    route = sql.query(f"SELECT * EXCLUDE (geometry) FROM routes WHERE origin = '{origin}' "
-                      f"AND destination = '{destination}' AND variant = '{nb['variant']}'").iloc[0]
-    p = data.dataset(origin, destination, nb["variant"]).loc[date]
-    transit = route["sea_days"] + route["land_days"]
-    paid = bool(nb["duty_paid"]) if destination == "rotterdam" else None
-    lines = []
-
-    def line(key, label, usd, source, kind, as_of=None, updated=None, detail=""):
-        lines.append({"key": key, "label": label, "usd": usd, "source": source, "kind": kind,
-                      "as_of": as_of, "updated": updated, "detail": detail})
-
-    if paid is False:
-        contract, settle, settled = (p["premium_du_contract"], p["premium_du_settle"],
-                                     p["premium_du_trade_date"])
-    else:
-        contract, settle, settled = (p["premium_contract"], p["premium_settle"],
-                                     p["premium_trade_date"])
-    if destination == "midwest":
-        label = "US Midwest premium, duty-paid delivered"
-        source = "CME AUP futures (Platts Midwest), via TradingView"
-        detail = f"{contract} settle {100 * settle:.2f} US¢/lb x 2,204.6 lb/t"
-    elif destination == "rotterdam":
-        label = f"Rotterdam in-warehouse premium, {'duty-paid' if paid else 'duty-unpaid'}"
-        source = f"CME {'EDP' if paid else 'AEP'} futures (Fastmarkets P1020A), via TradingView"
-        detail = f"{contract} settle"
-    else:
-        label = "Japan premium, CIF main ports"
-        source = "CME MJP futures (Platts MJP spot), via TradingView"
-        detail = f"{contract} settle"
-    line("premium", label, nb["premium"], source, "market", settled,
-         stamps.get(f"premiums/{contract}.csv"), f"{detail}; arrival {p['arrival']:%d %b %Y}")
-
-    if nb["us_duty"] > 0:
-        # proclaimed by the trade date, in force on arrival
-        t = sql.query(f"SELECT signed, effective, rate, document FROM tariffs WHERE origin_group "
-                      f"= '{c.ORIGINS[origin]['tariff']}' ORDER BY signed").reset_index(drop=True)
-        t = t.loc[min(t.index[t["signed"] <= date].max(),
-                      t.index[t["effective"] <= p["arrival"]].max())]
-        assert t["rate"] == p["us_tariff"]
-        line("us_duty", "Section 232 duty", -nb["us_duty"],
-             f"{t['document']}, data/policy/tariffs.csv", "policy", t["effective"],
-             committed(c.DATA / "policy" / "tariffs.csv"),
-             f"{t['rate']:.0%} of the FOB customs value, in force on arrival")
-    if nb["eu_duty"] > 0:
-        line("eu_duty", "EU import duty", -nb["eu_duty"], "TARIC CN 7601 10 00, config.EU_DUTY",
-             "assumption", detail=f"{c.EU_DUTY:.0%} of LME cash plus the duty-unpaid premium")
-    if nb["cbam"] > 0:
-        quarter = sql.query(f"SELECT quarter FROM cbam_price WHERE published = "
-                            f"TIMESTAMP '{p['cbam_published']:%Y-%m-%d}'")["quarter"].iloc[0]
-        certificates = nb["cbam"] / (p["cbam_price"] * p["eurusd"])
-        line("cbam", "CBAM certificates", -nb["cbam"],
-             f"European Commission, {quarter} certificate price", "policy", p["cbam_published"],
-             committed(c.DATA / "policy" / "cbam_price.csv"),
-             f"{certificates:.3f} certificates/t x EUR {p['cbam_price']:.2f}/tCO2e x "
-             f"{p['eurusd']:.4f} USD/EUR (FRED, {p['eurusd_date']:%d %b %Y})")
-
-    if nb["freight_sea"] > 0:
-        line("freight_sea", "Sea freight", -nb["freight_sea"],
-             f"Modelled proxy: Drewry WCI Shanghai-Rotterdam, USD {c.WCI_USD_PER_BOX:,}/FEU, "
-             f"{c.TONNES_PER_BOX} t/box, scaled by distance", "proxy", pd.Timestamp(c.WCI_DATE),
-             detail=f"{route['distance_nm']:,.0f} nm {route['port_from']} to {route['port_to']}, "
-                    f"{route['sea_days']:.1f} days at {c.SPEED_KNOTS} knots")
-    if nb["freight_land"] > 0:
-        how = "Rail or truck" if origin == "quebec" else f"Barge or rail from {route['port_to']}"
-        line("freight_land", "Inland freight", -nb["freight_land"], "Model assumption",
-             "assumption", detail=f"{how} to the Midwest, {route['land_days']:.0f} days")
-    if nb["handling"] > 0:
-        line("handling", "Warehouse handling", -nb["handling"], "Model assumption", "assumption",
-             detail="discharge and in-charge into an LME-listed shed")
-    if nb["war"] > 0:
-        war = sql.query("SELECT * FROM war_surcharges ORDER BY effective")
-        war = war[war["effective"] <= date].groupby("area").last()
-        areas = [a for a in ("gulf", "red_sea") if p[f"war_{a}"] > 0]
-        parts = [f"{a.replace('_', ' ').title()} USD {war.loc[a, 'usd_per_teu']:,.0f}/TEU "
-                 f"({war.loc[a, 'carrier']}, from {war.loc[a, 'effective']:%d %b %Y})"
-                 for a in areas]
-        line("war", "War-risk surcharges", -nb["war"],
-             "Carrier notices, data/freight/war_surcharges.csv", "policy",
-             max(war.loc[a, "effective"] for a in areas),
-             committed(c.DATA / "freight" / "war_surcharges.csv"),
-             " + ".join(parts) + f", / {c.TONNES_PER_BOX} t per box")
-
-    line("insurance", "Cargo insurance", -nb["insurance"], "Model assumption", "assumption",
-         detail=f"{c.INSURANCE_RATE:.2%} of LME cash per voyage")
-    line("funding", "Funding", -nb["funding"], "FRED EFFR + model funding spread", "market",
-         p["rate_date"], stamps.get("fred/effr.csv"),
-         f"(EFFR {p['rate']:.2f}% + {100 * c.FUNDING_SPREAD:.2f}%) on LME cash for "
-         f"{transit + c.PORT_DAYS:.0f} days ({transit:.0f} travelling, {c.PORT_DAYS} in port)")
-    spread = p["cash"] - p["three_month"]
-    line("curve", "LME curve during the voyage", -nb["curve"],
-         "LME official prices, via Westmetall", "market", date, stamps.get("lme/aluminium.csv"),
-         f"cash - 3M {spread:+,.0f} USD/t over {p['days']} days, for {transit:.0f} days "
-         f"travelling ({'backwardation, a cost' if spread > 0 else 'contango, a gain'})")
-
-    other = None  # Rotterdam: the sale not taken
-    if destination == "rotterdam":
-        other = nb["duty_unpaid_netback"] if paid else nb["duty_paid_netback"]
-        other = None if pd.isna(other) else other
-    info = {"variant": nb["variant"], "netback": nb["netback"], "duty_paid": paid,
-            "alternative": other, "arrival": p["arrival"], "cash": p["cash"],
-            "three_month": p["three_month"], "distance_nm": route["distance_nm"],
-            "sea_days": route["sea_days"], "land_days": route["land_days"],
-            "passages": [PASSAGE_NAMES.get(x, x) for x in route["passages"].split(",") if x],
-            "us_tariff": p["us_tariff"], "eu_free": c.ORIGINS[origin]["eu_free"]}
-    return info, lines
+def trade_dates(nb):
+    """The trade dates on which all fifteen netbacks exist."""
+    count = nb.groupby("trade_date")["netback"].count()
+    return count[count == len(ORIGINS) * len(DESTINATIONS)].index.sort_values()
 
 
-def summary(nb):
-    """The latest trade date with all fifteen netbacks, the one before it, and what they say:
-    each origin's best destination and lead, the largest move, the nearest tipping point."""
-    complete = nb.groupby("trade_date")["netback"].count() == len(ORIGINS) * len(DESTINATIONS)
-    dates = complete[complete].index.sort_values()
-    date, before = dates[-1], dates[-2]
-    now = nb[nb["trade_date"] == date].pivot(index="origin", columns="destination",
-                                            values="netback").loc[ORIGINS, DESTINATIONS]
-    then = nb[nb["trade_date"] == before].pivot(index="origin", columns="destination",
-                                               values="netback").loc[ORIGINS, DESTINATIONS]
-    best, second, lead = {}, {}, {}
+def grid(nb, date):
+    """Origins by destinations, netback in USD/t, on one trade date."""
+    day_rows = nb[nb["trade_date"] == date]
+    return day_rows.pivot(index="origin", columns="destination",
+                          values="netback").loc[ORIGINS, DESTINATIONS]
+
+
+def lead(row, best):
+    """Netback at the best destination minus the best of the other two."""
+    return row[best] - row.drop(best).max()
+
+
+def decision(nb, date, before):
+    """One row per origin: where the next tonne goes, by how much, since when, and what it would
+    take to change it."""
+    now, then = grid(nb, date), grid(nb, before)
+    dates = trade_dates(nb)
+    history = nb[nb["trade_date"].isin(dates)].pivot_table(
+        index="trade_date", columns=["origin", "destination"], values="netback")
+    cheap = grid(netback.table(freight_scale=1 - FREIGHT_SHOCK), date)
+    dear = grid(netback.table(freight_scale=1 + FREIGHT_SHOCK), date)
+    ladder = netback.tipping(nb, date)
+    variants = nb[nb["trade_date"] == date].set_index(["origin", "destination"])["variant"]
+
+    rows = []
     for o in ORIGINS:
         ranked = now.loc[o].sort_values(ascending=False)
-        best[o], second[o] = ranked.index[0], ranked.index[1]
-        lead[o] = ranked.iloc[0] - ranked.iloc[1]
-    move = (now - then).stack()
-    largest = move.abs().idxmax()
-    ladder = netback.tipping(nb, date)
-    nearest = (ladder["midwest_quoted"] - ladder["midwest_tipping"]).abs().idxmin()
-    best_then = then.idxmax(axis=1)
-    alerts = [(o, best[o], best_then[o]) for o in ORIGINS if best[o] != best_then[o]]
-    return {"date": date, "before": before, "now": now, "then": then, "best": best,
-            "second": second, "lead": lead, "largest": largest, "move": move[largest],
-            "ladder": ladder, "nearest": nearest, "alerts": alerts}
+        best = ranked.index[0]
+        best_by_date = history[o].idxmax(axis=1)
+        other = best_by_date.index[best_by_date != best]
+        if len(other) == 0:
+            since = dates[0]
+        else:
+            since = dates[dates > other.max()][0]
+        rows.append({"origin": o, "best": best, "netback": ranked.iloc[0],
+                     "second": ranked.index[1], "lead": ranked.iloc[0] - ranked.iloc[1],
+                     "lead_before": lead(then.loc[o], best), "best_before": then.loc[o].idxmax(),
+                     "best_since": since, "variant": variants[(o, best)],
+                     "lead_cheap_freight": lead(cheap.loc[o], best),
+                     "lead_dear_freight": lead(dear.loc[o], best),
+                     "midwest_quoted": ladder.loc[o, "midwest_quoted"],
+                     "midwest_tipping": ladder.loc[o, "midwest_tipping"]})
+    return pd.DataFrame(rows).set_index("origin")
+
+
+def premiums(nb, date, before):
+    """Every premium contract a route sells on today: settle, change, and how many settles in a
+    row it has printed the same number."""
+    variants = nb[nb["trade_date"] == date].set_index(["origin", "destination"])["variant"]
+    used = []
+    for (o, d), variant in variants.items():
+        p = data.dataset(o, d, variant).loc[date]
+        legs = [("premium", c.PREMIUMS[d])]
+        if d == "rotterdam":
+            legs.append(("premium_du", c.DUTY_UNPAID))
+        for leg, product in legs:
+            used.append({"product": product, "contract": p[f"{leg}_contract"],
+                         "route": f"{NAMES[o]} {NAMES[d]}"})
+    used = pd.DataFrame(used).groupby(["product", "contract"])["route"].apply(", ".join)
+
+    names = ", ".join(f"'{x}'" for x in used.index.get_level_values("contract"))
+    settles = sql.query(f"SELECT contract, delivery_month, trade_date, settle FROM futures "
+                        f"WHERE contract IN ({names}) AND trade_date <= TIMESTAMP "
+                        f"'{date:%Y-%m-%d}' ORDER BY trade_date")
+    rows = []
+    for (product, contract), routes in used.items():
+        s = settles[settles["contract"] == contract]
+        values = s["settle"].to_numpy()
+        flat = 1
+        while flat < len(values) and values[-flat - 1] == values[-1]:
+            flat += 1
+        earlier = s[s["trade_date"] <= before]
+        scale = 100 if product == "AUP" else 1  # AUP in US c/lb
+        rows.append({"product": product, "contract": contract,
+                     "month": s["delivery_month"].iloc[-1], "settle": values[-1] * scale,
+                     "change": (values[-1] - earlier["settle"].iloc[-1]) * scale,
+                     "settled": s["trade_date"].iloc[-1], "flat_settles": flat,
+                     "flat_since": s["trade_date"].iloc[-flat], "routes": routes})
+    return pd.DataFrame(rows)
+
+
+def market(date, before):
+    """The day's LME, funding, euro and Red Sea traffic as the model read them."""
+    p = data.dataset("gulf", "rotterdam", "detour")
+    now, then = p.loc[date], p.loc[before]
+    lme = p.loc[:date, "cash"] - p.loc[:date, "three_month"]
+    spread = now["cash"] - now["three_month"]
+    if spread >= lme.max():
+        rank = f"widest since {day(lme.index[0])}"
+    else:
+        rank = f"{int(100 * (lme < spread).mean())}th percentile since {day(lme.index[0])}"
+    rows = [("LME cash", "USD/t", now["cash"], now["cash"] - then["cash"], 1, day(date)),
+            ("LME 3-month", "USD/t", now["three_month"],
+             now["three_month"] - then["three_month"], 1, day(date)),
+            ("Cash − 3M", "USD/t", spread, spread - (then["cash"] - then["three_month"]), 1, rank),
+            ("EFFR", "%", now["rate"], now["rate"] - then["rate"], 2,
+             f"rate of {day(now['rate_date'])}"),
+            ("EUR/USD", "", now["eurusd"], now["eurusd"] - then["eurusd"], 4,
+             f"weekly, rate of {day(now['eurusd_date'])}"),
+            ("Bab el-Mandeb, container transits", "x 2019", now["bab_el_mandeb"],
+             now["bab_el_mandeb"] - then["bab_el_mandeb"], 2,
+             f"detour below {c.CAPE_THRESHOLD:.2f}")]
+    return pd.DataFrame(rows, columns=["series", "unit", "value", "change", "digits", "note"])
+
+
+def freshness(date, today, failed=()):
+    """Each input with its latest observation, its age today, and whether it is stale."""
+    obs = sql.query("SELECT series, MAX(obs_date) AS d FROM prices GROUP BY 1").set_index(
+        "series")["d"]
+    settled = sql.query("SELECT MAX(trade_date) AS d FROM futures")["d"].iloc[0]
+    stamps = sql.query("SELECT file, MAX(ingested_at) AS t FROM raw_prices GROUP BY file")
+    stamps = stamps.set_index("file")["t"]
+    premium_stamp = stamps[stamps.index.str.startswith("premiums/")].max()
+
+    share = data.traffic().dropna(subset=["share"])
+    released = share["published_utc"].max()
+    week = share[share["published_utc"] == released]["date"].max()
+    cbam = sql.query("SELECT quarter, published FROM cbam_price ORDER BY published").iloc[-1]
+    newest_month = flows.releases()["period"].max()
+    tariff = sql.query("SELECT MAX(signed) AS d FROM tariffs")["d"].iloc[0]
+    war = sql.query("SELECT MAX(effective) AS d FROM war_surcharges")["d"].iloc[0]
+
+    def old(d, limit):
+        return (today - pd.Timestamp(d)).days > limit
+
+    rows = [
+        ("LME official prices", "Westmetall", day(obs["cash"]),
+         old(obs["cash"], STALE_DAYS["market"]), stamps.get("lme/aluminium.csv"), "lme"),
+        ("Premium futures AUP, EDP, AEP, MJP", "CME settles via TradingView", day(settled),
+         old(settled, STALE_DAYS["market"]), premium_stamp, "premiums"),
+        ("EFFR", "FRED", day(obs["rate"]), old(obs["rate"], STALE_DAYS["market"]),
+         stamps.get("fred/effr.csv"), "fred"),
+        ("EUR/USD", "FRED, Fed H.10, weekly", day(obs["eurusd"]),
+         old(obs["eurusd"], STALE_DAYS["eurusd"]), stamps.get("fred/eurusd.csv"), "fred"),
+        ("Imports of HS 7601", "UN Comtrade, Eurostat Comext", f"{newest_month:%b %Y}",
+         old(newest_month, STALE_DAYS["trade"]),
+         sql.query("SELECT MAX(ingested_at) AS d FROM raw_flows")["d"].iloc[0], "comtrade comext"),
+        ("Chokepoint transits", "IMF PortWatch, by hand",
+         f"week to {day(week)}, released {day(released)}",
+         today - released.tz_localize(None) > pd.Timedelta(c.PORTWATCH_TOLERANCE),
+         committed(c.DATA / "portwatch" / "daily_chokepoints.csv"), None),
+        ("CBAM certificate price", "European Commission, by hand",
+         f"{cbam['quarter']}, published {day(cbam['published'])}",
+         today - cbam["published"] > pd.Timedelta(c.CBAM_TOLERANCE),
+         committed(c.DATA / "policy" / "cbam_price.csv"), None),
+        ("Section 232 duties", "Federal Register, by hand", f"last change signed {day(tariff)}",
+         False, committed(c.DATA / "policy" / "tariffs.csv"), None),
+        ("War-risk surcharges", "carrier notices, by hand", f"last change {day(war)}", False,
+         committed(c.DATA / "freight" / "war_surcharges.csv"), None),
+        ("Sea freight", "Drewry WCI, fixed in config.py", f"WCI of {day(c.WCI_DATE)}", False,
+         None, None)]
+    out = pd.DataFrame(rows, columns=["input", "source", "latest", "stale", "ingested",
+                                      "download"])
+    out["failed"] = [any(name in failed for name in str(x).split()) for x in out["download"]]
+    return out
+
+
+def blind(nb, date):
+    """Routes priced direct through Suez only because the Red Sea traffic is unknown that day."""
+    day_rows = nb[(nb["trade_date"] == date) & (nb["variant"] == "direct")]
+    detours = sql.query("SELECT origin, destination FROM routes WHERE variant = 'detour'")
+    out = []
+    for _, r in day_rows.merge(detours).iterrows():
+        traffic = data.dataset(r["origin"], r["destination"], "direct").loc[date, "bab_el_mandeb"]
+        if pd.isna(traffic):
+            out.append((r["origin"], r["destination"]))
+    return out
+
+
+def missing(nb, date):
+    """Routes with no netback on the trade dates after the last complete one."""
+    later = nb[nb["trade_date"] > date]
+    out = []
+    for o in ORIGINS:
+        for d in DESTINATIONS:
+            rows = later[(later["origin"] == o) & (later["destination"] == d)]
+            if len(later) and rows["netback"].count() < later["trade_date"].nunique():
+                out.append(f"{NAMES[o]} {NAMES[d]}")
+    return out
+
+
+def alerts(dec, prem, mkt, fresh, date, today, gaps=(), unseen=()):
+    """What to check before acting, data problems first."""
+    out = []
+    if unseen:
+        routes = ", ".join(f"{NAMES[o]} {NAMES[d]}" for o, d in unseen)
+        out.append(("data", f"No Red Sea traffic for {day(date)}: {routes} priced through Suez "
+                            f"by default, not by the route rule. Their netbacks are not "
+                            f"reliable until data/portwatch/daily_chokepoints.csv is updated."))
+    if gaps:
+        out.append(("data", f"No netback after {day(date)} for {', '.join(gaps)}: a premium leg "
+                            f"is missing or older than {c.TOLERANCE}. The page shows {day(date)}, "
+                            f"the last date with all fifteen."))
+    behind = (today - date).days > STALE_DAYS["market"] and not gaps
+    if behind:
+        out.append(("data", f"Prices end on {day(date)}, {(today - date).days} days ago: run "
+                            f"python src/dashboard.py."))
+    for _, r in fresh.iterrows():
+        if behind and r["download"] and not r["failed"]:
+            continue  # the refresh above fixes these
+        if r["failed"]:
+            out.append(("data", f"{r['input']}: download failed on this refresh, the data on "
+                                f"file are kept."))
+        elif r["stale"] and r["input"] == "Chokepoint transits":
+            out.append(("data", f"PortWatch: {r['latest']}, past its 14-day tolerance: on "
+                                f"newer trade dates the route rule no longer sees Bab el-Mandeb "
+                                f"and prices the direct Suez voyage. Download "
+                                f"data/portwatch/daily_chokepoints.csv."))
+        elif r["stale"] and r["input"] == "CBAM certificate price":
+            out.append(("data", "CBAM price past its tolerance: on newer trade dates a "
+                                "duty-paid sale paying CBAM cannot be priced. Add the new quarter "
+                                "to data/policy/cbam_price.csv."))
+        elif r["stale"]:
+            out.append(("data", f"{r['input']}: latest observation {r['latest']}."))
+
+    for o, r in dec.iterrows():
+        if r["best"] != r["best_before"]:
+            out.append(("watch", f"{NAMES[o]} switched from {NAMES[r['best_before']]} to "
+                                 f"{NAMES[r['best']]}."))
+        if r["lead_cheap_freight"] < 0 or r["lead_dear_freight"] < 0:
+            if r["lead_cheap_freight"] < 0:
+                way = "lower"
+            else:
+                way = "higher"
+            out.append(("watch", f"{NAMES[o]}: {NAMES[r['best']]} leads by {num(r['lead'])} "
+                                 f"USD/t, lost with freight {FREIGHT_SHOCK:.0%} {way}."))
+        gap = r["midwest_tipping"] - r["midwest_quoted"]
+        if abs(gap) < NEAR_TIPPING:
+            out.append(("watch", f"{NAMES[o]} is {num(abs(gap), 1)} US c/lb from its Midwest "
+                                 f"tipping point ({num(r['midwest_tipping'], 1)})."))
+
+    for _, r in prem[prem["flat_settles"] >= FLAT_SETTLES].iterrows():
+        out.append(("watch", f"{r['contract']} has settled at {num(r['settle'], 2)} for "
+                             f"{r['flat_settles']} settles, since {day(r['flat_since'])}: a mark, "
+                             f"not a market. Used by {r['routes']}."))
+    paid = prem[prem["product"] == c.PREMIUMS["rotterdam"]].set_index("month")["settle"]
+    unpaid = prem[prem["product"] == c.DUTY_UNPAID].set_index("month")["settle"]
+    for month in paid.index.intersection(unpaid.index):
+        if paid[month] < unpaid[month]:
+            out.append(("watch", f"Rotterdam {month:%b %Y}: duty-paid {num(paid[month])} under "
+                                 f"duty-unpaid {num(unpaid[month])} USD/t, an inversion."))
+
+    spread = mkt.set_index("series").loc["Cash − 3M"]
+    if spread["note"].startswith("widest") or spread["note"].startswith(("99", "98")):
+        out.append(("watch", f"LME cash − 3M at {num(spread['value'])} USD/t, {spread['note']}."))
+    return out
+
+
+def chart(nb, date, months=6):
+    """Netback by destination for each origin over the last months, as inline SVG."""
+    recent = nb[(nb["trade_date"] > date - pd.DateOffset(months=months))
+                & (nb["trade_date"] <= date)]
+    plt.rcParams.update({"font.size": 8, "svg.fonttype": "none", "font.family": "sans-serif"})
+    fig, axes = plt.subplots(1, len(ORIGINS), figsize=(13, 2.4), sharex=True)
+    for ax, o in zip(axes, ORIGINS):
+        lines = recent[recent["origin"] == o].pivot(index="trade_date", columns="destination",
+                                                   values="netback")
+        for d in DESTINATIONS:
+            ax.plot(lines.index, lines[d], color=COLORS[d], lw=1.2, label=NAMES[d])
+        ax.set_title(NAMES[o], fontsize=9, loc="left")
+        ax.axhline(0, color="#999", lw=0.5)
+        ax.grid(axis="y", color="#e6e8eb", lw=0.5)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.tick_params(axis="x", labelrotation=0)
+        ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter("%b"))
+    axes[0].set_ylabel("USD/t")
+    axes[-1].legend(frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
+    fig.tight_layout()
+    out = io.StringIO()
+    fig.savefig(out, format="svg")
+    plt.close(fig)
+    svg = out.getvalue()
+    return svg[svg.index("<svg"):]
+
+
+def table(header, rows, right=()):
+    """An html table; a cell is text or (text, css class). Columns in right are numbers."""
+    head = "".join(f'<th class="n">{h}</th>' if i in right else f"<th>{h}</th>"
+                   for i, h in enumerate(header))
+    body = ""
+    for row in rows:
+        cells = ""
+        for i, x in enumerate(row):
+            text, cls = x if isinstance(x, tuple) else (x, "")
+            if i in right:
+                cls = (cls + " n").strip()
+            cells += f'<td class="{cls}">{text}</td>' if cls else f"<td>{text}</td>"
+        body += f"<tr>{cells}</tr>"
+    return f'<div class="wrap"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def via(origin, destination, variant):
+    """How the cargo travels: rail, Suez, the Cape, Panama, or direct."""
+    passages = sql.query(f"SELECT passages FROM routes WHERE origin = '{origin}' AND destination "
+                         f"= '{destination}' AND variant = '{variant}'")["passages"].iloc[0]
+    if variant == "rail":
+        return "rail"
+    for passage, name in (("south_africa", "Cape"), ("panama", "Panama"),
+                          ("babalmandab", "Suez")):
+        if passage in passages:
+            return name
+    return "direct"
+
+
+def route_cell(origin, destination, variant, unseen):
+    """The route, in red when it is Suez only for want of traffic data."""
+    if (origin, destination) in unseen:
+        return ("Suez, no traffic data", "flag")
+    return via(origin, destination, variant)
+
+
+CSS = """
+body{font:13px/1.45 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;color:#1d2125;
+background:#fff;max-width:1200px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:18px;margin:0}h2{font-size:14px;margin:28px 0 8px;padding-bottom:4px;
+border-bottom:1px solid #1d2125}p{margin:4px 0}.muted,small{color:#6b7280}
+.head{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:baseline}
+table{border-collapse:collapse;font-variant-numeric:tabular-nums;width:100%}
+th,td{padding:4px 8px;border-bottom:1px solid #e6e8eb;text-align:left;white-space:nowrap}
+th{font-size:11px;font-weight:600;color:#4b5563;background:#f6f7f8}
+.n{text-align:right}.wrap{overflow-x:auto}.best{font-weight:700;background:#eef3fa}
+.neg{color:#b42318}.flag{color:#b42318;font-weight:600}.amber{color:#a15c00;font-weight:600}
+ul.alerts{list-style:none;padding:0;margin:0}ul.alerts li{padding:5px 8px;margin:3px 0;
+border-left:3px solid #a15c00;background:#fdf8f0}ul.alerts li.data{border-color:#b42318;
+background:#fdf3f2}.ok{padding:5px 8px;border-left:3px solid #2e7d32;background:#f2f8f2}
+svg{max-width:100%;height:auto}code{font-size:12px}
+"""
 
 
 def page(nb, refreshed, failed=()):
-    """The whole page as html, top to bottom. refreshed is when the data were last refreshed,
-    failed the download sources that did not answer on that run."""
-    t = summary(nb)
-    date = t["date"]
-    stamps = sql.query("SELECT file, MAX(ingested_at) AS t FROM raw_prices "
-                       "GROUP BY file").set_index("file")["t"].to_dict()
-    esc = html.escape
+    """The whole page as html."""
+    dates = trade_dates(nb)
+    date, before = dates[-1], dates[-2]
+    today = refreshed.tz_localize(None).normalize()
+    now, then = grid(nb, date), grid(nb, before)
+    dec = decision(nb, date, before)
+    prem = premiums(nb, date, before)
+    mkt = market(date, before)
+    fresh = freshness(date, today, failed)
+    unseen = blind(nb, date)
+    flags = alerts(dec, prem, mkt, fresh, date, today, missing(nb, date), unseen)
 
-    # header
-    warning = ""
-    if failed:
-        warning = (f'<p class="alert">Download failed on this refresh for: {", ".join(failed)}. '
-                   f'Those inputs keep the data on file; their dates are under Sources and '
-                   f'freshness.</p>')
-    header = f"""<header>
-  <div>
-    <h1>Primary aluminium netbacks, {day(date)}</h1>
-    <p class="meta">Netbacks in USD/t FOB at origin, over LME cash &nbsp;|&nbsp; Market data as
-    of {day(date)}</p>
-  </div>
-  <div class="refreshed">
-    <div>Data refreshed <b>{refreshed:%d %b %Y %H:%M} UTC</b></div>
-    <div class="muted">To refresh: <code>python src/dashboard.py</code></div>
-  </div>
-</header>{warning}"""
-
-    # sources and freshness
-    obs = sql.query("SELECT series, MAX(obs_date) AS d FROM prices "
-                    "GROUP BY 1").set_index("series")["d"]
-    settled = sql.query("SELECT MAX(trade_date) AS d FROM futures")["d"].iloc[0]
-    trade = sql.query("SELECT MAX(ingested_at) AS d FROM raw_flows")["d"].iloc[0]
-    cbam = sql.query("SELECT quarter, published FROM cbam_price ORDER BY published").iloc[-1]
-    tariff = sql.query("SELECT MAX(signed) AS d FROM tariffs")["d"].iloc[0]
-    war = sql.query("SELECT MAX(effective) AS d FROM war_surcharges")["d"].iloc[0]
-    share = data.traffic()
-    anchor = data.to_utc(pd.Series([date]), c.ASOF).iloc[0]
-    share = share[share["published_utc"] <= anchor].dropna(subset="share")
-    share = share.sort_values("date").groupby("portname").last()
-    traffic = {n: {"share": round(float(r["share"]), 3), "week_to": f"{r['date']:%Y-%m-%d}"}
-               for n, r in share.iterrows()}
-    week = max(v["week_to"] for v in traffic.values())
-
-    def age(d, limit):
-        days = (date - pd.Timestamp(d)).days
-        return f' <span class="stale">{days} days old</span>' if days > limit else ""
-
-    auto = [("LME cash and 3M official prices", "Westmetall",
-             day(obs["cash"], True) + age(obs["cash"], STALE_DAYS["market"]),
-             stamps.get("lme/aluminium.csv")),
-            ("Premium futures AUP, EDP, AEP, MJP", "CME settlements via TradingView",
-             day(settled, True) + age(settled, STALE_DAYS["market"]),
-             max(v for k, v in stamps.items() if k.startswith("premiums/"))),
-            ("Effective federal funds rate", "FRED EFFR",
-             day(obs["rate"], True) + age(obs["rate"], STALE_DAYS["market"]),
-             stamps.get("fred/effr.csv")),
-            ("EUR/USD", "FRED DEXUSEU (Fed H.10, weekly release)",
-             day(obs["eurusd"], True) + age(obs["eurusd"], STALE_DAYS["market"]),
-             stamps.get("fred/eurusd.csv")),
-            ("Imports of unwrought aluminium", "UN Comtrade, Eurostat Comext",
-             f"{flows.releases()['period'].max():%b %Y}", trade)]
-    manual = [("Section 232 tariffs", "data/policy/tariffs.csv",
-               f"last change signed {day(tariff, True)}",
-               committed(c.DATA / "policy" / "tariffs.csv")),
-              ("CBAM certificate price", "data/policy/cbam_price.csv, European Commission",
-               f"{cbam['quarter']}, published {day(cbam['published'], True)}"
-               + age(cbam["published"], STALE_DAYS["cbam"]),
-               committed(c.DATA / "policy" / "cbam_price.csv")),
-              ("War-risk surcharges", "data/freight/war_surcharges.csv, carrier notices",
-               f"last change {day(war, True)}",
-               committed(c.DATA / "freight" / "war_surcharges.csv")),
-              ("Chokepoint transits", "data/portwatch/daily_chokepoints.csv, IMF PortWatch",
-               f"week to {day(week, True)}" + age(week, STALE_DAYS["portwatch"]),
-               committed(c.DATA / "portwatch" / "daily_chokepoints.csv")),
-              ("Sea freight calibration", "Drewry WCI Shanghai-Rotterdam, config.py",
-               f"WCI of {day(c.WCI_DATE, True)}", "Model calibration"),
-              ("Press premium checks", "data/press, not used in the netback", "",
-               committed(c.DATA / "press" / "premiums.csv")),
-              ("Funding spread, insurance, handling, inland freight, port days, speed",
-               "config.py", "Fixed in model", "Model assumption")]
-    rows = {}
-    for group, items in (("auto", auto), ("manual", manual)):
-        rows[group] = "".join(
-            f"<tr><td>{esc(a)}</td><td class='src'>{esc(b)}</td><td>{x}</td>"
-            f"<td>{u if isinstance(u, str) else day(u, True)}</td></tr>" for a, b, x, u in items)
-    sources = f"""<details class="sources"><summary>Sources and freshness</summary>
-<table><thead><tr><th>Input</th><th>Source</th><th>Latest observation</th><th>Last ingested</th>
-</tr></thead><tbody>
-<tr class="group"><td colspan="4">Downloaded by python src/dashboard.py</td></tr>{rows['auto']}
-<tr class="group"><td colspan="4">Kept by hand (last change to the file)</td></tr>{rows['manual']}
-</tbody></table></details>"""
-
-    # summary
-    best = "; ".join(f'{NAMES[o]} &rarr; <span class="d-{t["best"][o]}">{NAMES[t["best"][o]]}'
-                     f'</span> ({num(t["lead"][o], sign=True)} USD/t)' for o in ORIGINS)
-    o, d = t["largest"]
-    n = t["nearest"]
-    tip = t["ladder"].loc[n]
-    if tip["best"] == "midwest":
-        tipping = (f"{NAMES[n]} leaves the Midwest below {num(tip['midwest_tipping'], 1)} "
-                   f"US¢/lb (quoted: {num(tip['midwest_quoted'], 1)} US¢/lb)")
-    else:
-        tipping = (f"{NAMES[n]} switches to the Midwest at {num(tip['midwest_tipping'], 1)} "
-                   f"US¢/lb (quoted: {num(tip['midwest_quoted'], 1)} US¢/lb)")
-    alerts = "".join(f'<p class="alert">{NAMES[a]} now favours {NAMES[new]} over {NAMES[old]}.'
-                     f'</p>' for a, new, old in t["alerts"])
-    lines = (f"<p><b>Today:</b> {best}.</p>"
-             f"<p><b>Largest move since {t['before'].day} {t['before']:%B}:</b> {NAMES[o]} "
-             f"&rarr; {NAMES[d]}, {num(t['move'], sign=True)} USD/t.</p>"
-             f"<p><b>Nearest Midwest tipping point:</b> {tipping}.</p>")
+    # decision
+    rows = []
+    for o, r in dec.iterrows():
+        gap = r["midwest_tipping"] - r["midwest_quoted"]
+        if r["best"] == "midwest":
+            needed = f"leaves below {num(r['midwest_tipping'], 1)}"
+        else:
+            needed = f"switches above {num(r['midwest_tipping'], 1)}"
+        stress = min(r["lead_cheap_freight"], r["lead_dear_freight"])
+        rows.append([NAMES[o], (NAMES[r["best"]], "best"), num(r["netback"]),
+                     NAMES[r["second"]], num(r["lead"]),
+                     num(r["lead"] - r["lead_before"], sign=True),
+                     (num(stress), "flag" if stress < 0 else ""),
+                     day(r["best_since"]), route_cell(o, r["best"], r["variant"], unseen),
+                     num(r["midwest_quoted"], 1), needed,
+                     (num(gap, 1, sign=True), "amber" if abs(gap) < NEAR_TIPPING else "")])
+    decision_table = table(["Origin", "Best", "Netback", "Second", "Lead", "Lead Δ 1d",
+                            f"Lead, freight ±{FREIGHT_SHOCK:.0%}", "Best since", "Route",
+                            "Midwest quoted", "Midwest tipping", "Tipping − quoted"],
+                           rows, right=(2, 4, 5, 6, 9, 11))
 
     # matrix
-    body = ""
+    rows = []
     for o in ORIGINS:
-        cells = ""
+        row = [NAMES[o]]
         for d in DESTINATIONS:
-            value, change = t["now"].loc[o, d], t["now"].loc[o, d] - t["then"].loc[o, d]
-            cls = "num" + (f" best best-{d}" if d == t["best"][o] else "")
-            cls += " neg" if value < 0 else ""
-            cells += (f'<td class="{cls}">{num(value)}<span class="chg">'
-                      f'{num(change, sign=True)}</span></td>')
-        body += (f"<tr><th>{NAMES[o]}</th>{cells}<td class='lead'><span class='d-{t['best'][o]}'>"
-                 f"{NAMES[t['best'][o]]}</span> by {num(t['lead'][o])} over "
-                 f"{NAMES[t['second'][o]]}</td></tr>")
-    head = "".join(f'<th class="num d-{d}">{NAMES[d]}</th>' for d in DESTINATIONS)
-    matrix = (f'<table class="matrix"><thead><tr><th>Origin</th>{head}<th>Best destination, '
-              f'lead</th></tr></thead><tbody>{body}</tbody></table><p class="note">Small '
-              f'figures: change since {day(t["before"], True)}. Highlighted: the best '
-              f'destination of each origin.</p>')
+            value = now.loc[o, d]
+            change = value - then.loc[o, d]
+            cls = "best" if d == dec.loc[o, "best"] else ("neg" if value < 0 else "")
+            row.append((f"{num(value)} <small>{num(change, sign=True)}</small>", cls))
+        rows.append(row)
+    matrix = table(["Origin"] + [NAMES[d] for d in DESTINATIONS], rows, right=(1, 2, 3))
 
-    # build-ups
-    buildups = ""
-    for d in DESTINATIONS:
-        routes = ""
-        for o in ORIGINS:
-            info, items = stack(o, d, date, stamps)
-            assert abs(sum(x["usd"] for x in items) - info["netback"]) < 1e-6
-            if d == t["best"][o]:
-                tag = (f'<span class="tag best-tag">Best, +{num(t["lead"][o])} over '
-                       f'{NAMES[t["second"][o]]}</span>')
-            else:
-                gap = info["netback"] - t["now"].loc[o, t["best"][o]]
-                tag = f'<span class="tag">{num(gap, sign=True)} vs {NAMES[t["best"][o]]}</span>'
-            if info["variant"] == "rail":
-                how = f"Rail, {info['land_days']:.0f} days"
-            else:
-                if info["variant"] == "direct":
-                    how = "Direct"
-                elif "Panama Canal" in info["passages"]:
-                    how = "Panama detour"
-                else:
-                    how = "Cape detour"
-                how += f", {info['distance_nm']:,.0f} nm, {info['sea_days']:.0f} days at sea"
-                how += f" + {info['land_days']:.0f} inland" if info["land_days"] else ""
-            table = ""
-            for x in items:
-                if x["as_of"] is None:
-                    as_of = '<span class="muted">Fixed in model</span>'
-                elif x["kind"] == "proxy":
-                    as_of = f"WCI of {day(x['as_of'], True)}"
-                else:
-                    as_of = day(x["as_of"], True)
-                    days_old = (date - pd.Timestamp(x["as_of"])).days
-                    if x["kind"] == "market" and days_old > 3:
-                        as_of += f' <span class="stale">{days_old} days old</span>'
-                updated = ('<span class="muted">Model assumption</span>' if x["updated"] is None
-                           else day(x["updated"], True))
-                table += (f'<tr><td>{esc(x["label"])}<div class="detail">{esc(x["detail"])}'
-                          f'</div></td><td class="num">{num(x["usd"], 1, True)}</td>'
-                          f'<td class="src">{esc(x["source"])}</td><td>{as_of}</td>'
-                          f'<td>{updated}</td></tr>')
-            table += (f'<tr class="total"><td>Netback at origin, FOB over LME cash</td>'
-                      f'<td class="num {"neg" if info["netback"] < 0 else ""}">'
-                      f'{num(info["netback"], 1, True)}</td><td class="src">Model calculation '
-                      f'(src/netback.py)</td><td>{day(date, True)}</td><td></td></tr>')
-            notes = [f"LME cash {num(info['cash'])} USD/t, 3M {num(info['three_month'])} USD/t "
-                     f"(Westmetall, {day(date, True)}). Arrival {day(info['arrival'], True)}: "
-                     f"priced on that month's contract."]
-            if d == "rotterdam":
-                sale = "duty-paid (EDP)" if info["duty_paid"] else "duty-unpaid (AEP)"
-                other = "duty-unpaid" if info["duty_paid"] else "duty-paid"
-                nets = ("cannot be priced yet" if info["alternative"] is None else
-                        f"nets {num(info['alternative'], 1)} USD/t "
-                        f"({num(info['alternative'] - info['netback'], 1, True)})")
-                notes.append(f"Sale selected: {sale}. The {other} alternative {nets}.")
-                if info["duty_paid"] and info["eu_free"]:
-                    notes.append("No EU duty: " + ("EEA, and outside CBAM." if o == "iceland"
-                                                   else "CETA preference."))
-            if d == "midwest" and info["us_tariff"] == 0:
-                notes.append("Section 232 rate 0% for this origin on this date.")
-            if info["passages"]:
-                notes.append("Passages: " + ", ".join(info["passages"]) + ".")
-            notes = "".join(f"<p>{esc(x)}</p>" for x in notes)
-            routes += (f'<details><summary><span class="route">{NAMES[o]} &rarr; {NAMES[d]}'
-                       f'</span><span class="num nb {"neg" if info["netback"] < 0 else ""}">'
-                       f'{num(info["netback"], 1, True)} USD/t</span>{tag}<span class="how">'
-                       f'{how}</span></summary><table class="stack"><thead><tr><th>Component'
-                       f'</th><th class="num">USD/t</th><th>Source</th><th>As of</th><th>Last '
-                       f'ingested</th></tr></thead><tbody>{table}</tbody></table>'
-                       f'<div class="notes">{notes}</div></details>')
-        unit = {"midwest": "AUP, duty-paid delivered, quoted in US¢/lb",
-                "rotterdam": "EDP duty-paid or AEP duty-unpaid, the better sale",
-                "japan": "MJP, CIF main Japanese ports"}[d]
-        buildups += (f'<div class="dest"><h3 class="d-{d}">{NAMES[d]} <span class="muted">'
-                     f'{unit}</span></h3>{routes}</div>')
+    # cost stacks
+    nb_day = nb[nb["trade_date"] == date].set_index(["origin", "destination"])
+    rows = []
+    for o in ORIGINS:
+        for d in DESTINATIONS:
+            r = nb_day.loc[(o, d)]
+            p = data.dataset(o, d, r["variant"]).loc[date]
+            contract = p["premium_contract"]
+            if d == "rotterdam" and not r["duty_paid"]:
+                contract = p["premium_du_contract"]
+            cls = "best" if d == dec.loc[o, "best"] else ""
+            rows.append([(f"{NAMES[o]} → {NAMES[d]}", cls), route_cell(o, d, r["variant"], unseen),
+                         contract, day(p["arrival"]), num(r["premium"])]
+                        + [num(-r[k]) if r[k] else "·" for k in COSTS]
+                        + [(num(r["netback"]), cls or ("neg" if r["netback"] < 0 else ""))])
+    stacks = table(["Route", "Via", "Contract", "Arrival", "Premium", "US duty", "EU duty",
+                    "CBAM", "Sea freight", "Land", "Handling", "War risk", "Insurance",
+                    "Funding", "Curve", "Netback"], rows, right=tuple(range(4, 16)))
 
-    # map
-    routes = sql.query("SELECT * FROM routes").merge(sql.query(
-        f"SELECT origin, destination, variant FROM netbacks "
-        f"WHERE trade_date = TIMESTAMP '{date:%Y-%m-%d}'"))
-    features = []
-    for _, r in routes.iterrows():
-        o, d = r["origin"], r["destination"]
-        value = t["now"].loc[o, d]
-        props = {"o": o, "dest": d, "origin": NAMES[o], "destination": NAMES[d],
-                 "netback": round(float(value), 1), "best": bool(d == t["best"][o]),
-                 "best_name": NAMES[t["best"][o]],
-                 "lead": round(float(t["lead"][o]), 1) if d == t["best"][o] else None,
-                 "gap": None if d == t["best"][o] else
-                 round(float(value - t["now"].loc[o, t["best"][o]]), 1)}
-        if r["variant"] == "rail":  # schematic
-            props |= {"variant": "Rail", "days": float(r["land_days"]), "passages": [],
-                      "schematic": True, "leg": "rail"}
-            features.append({"type": "Feature", "properties": props, "geometry": {
-                "type": "LineString", "coordinates": [c.ORIGINS[o]["port"], c.MIDWEST_POINT]}})
-            continue
-        names = [PASSAGE_NAMES.get(x, x) for x in r["passages"].split(",") if x]
-        # split at the antimeridian
-        line = [[(lon + 180) % 360 - 180, lat]
-                for lon, lat in json.loads(r["geometry"])["coordinates"]]
-        parts, part = [], [line[0]]
-        for lon, lat in line[1:]:
-            lon0, lat0 = part[-1]
-            if abs(lon - lon0) > 180:
-                edge = 180 if lon0 > 0 else -180
-                across = lon + 360 if lon0 > 0 else lon - 360
-                lat_edge = lat0 + (edge - lon0) / (across - lon0) * (lat - lat0)
-                parts.append(part + [[edge, lat_edge]])
-                part = [[-edge, lat_edge]]
-            part.append([lon, lat])
-        parts.append(part)
-        if r["variant"] == "direct":
-            variant = "Direct"
-        elif "Panama Canal" in names:
-            variant = "Panama detour"
-        else:
-            variant = "Cape detour"
-        props |= {"variant": variant, "distance_nm": round(float(r["distance_nm"])),
-                  "sea_days": round(float(r["sea_days"]), 1), "land_days": float(r["land_days"]),
-                  "passages": names, "port_from": r["port_from"], "port_to": r["port_to"],
-                  "traffic": {x: traffic[x] for x in names if x in traffic},
-                  "red_sea": traffic.get(c.PASSAGES["babalmandab"]) if r["variant"] == "detour"
-                  else None, "schematic": False, "leg": "sea"}
-        features.append({"type": "Feature", "properties": props,
-                         "geometry": {"type": "MultiLineString", "coordinates": parts}})
-        if d == "midwest":  # schematic
-            features.append({"type": "Feature",
-                             "properties": {**props, "schematic": True, "leg": "inland"},
-                             "geometry": {"type": "LineString",
-                                          "coordinates": [line[-1], list(c.MIDWEST_POINT)]}})
-    ports = [{"name": NAMES[o], "kind": "origin", "lon": v["port"][0], "lat": v["port"][1],
-              "port": routes.loc[routes["origin"] == o, "port_from"].dropna().iloc[0],
-              "best": NAMES[t["best"][o]], "dest": t["best"][o]} for o, v in c.ORIGINS.items()]
-    ports += [{"name": "Baltimore", "kind": "port", "lon": -76.596, "lat": 39.281,
-               "dest": "midwest"},
-              {"name": "New Orleans", "kind": "port", "lon": -90.063, "lat": 29.950,
-               "dest": "midwest"},
-              {"name": "US Midwest (delivered)", "kind": "destination",
-               "lon": c.MIDWEST_POINT[0], "lat": c.MIDWEST_POINT[1], "dest": "midwest"},
-              {"name": "Rotterdam", "kind": "destination", "lon": 4.442, "lat": 51.904,
-               "dest": "rotterdam"},
-              {"name": "Yokohama (Japan)", "kind": "destination", "lon": 139.635,
-               "lat": 35.458, "dest": "japan"}]
-    passages = [{"name": x, "lat": lat, "lon": lon, "traffic": traffic.get(x)}
-                for x, (lat, lon) in PASSAGE_POINTS.items()]
-    mapdata = json.dumps({"routes": {"type": "FeatureCollection", "features": features},
-                          "ports": ports, "passages": passages,
-                          "threshold": c.CAPE_THRESHOLD}, separators=(",", ":"))
-    mapdata = mapdata.replace("</", "<\\/")
-    checkboxes = "".join(f'<label><input type="checkbox" data-dest="{d}" checked> '
-                         f'<span class="d-{d}">{NAMES[d]}</span></label>' for d in DESTINATIONS)
-    options = "".join(f'<option value="{o}">{NAMES[o]}</option>' for o in ORIGINS)
-    swatches = "".join(f'<span><i class="sw {d}"></i>{NAMES[d]}</span>' for d in DESTINATIONS)
+    # market and premiums
+    rows = [[r["series"], r["unit"], num(r["value"], r["digits"]),
+             num(r["change"], r["digits"], sign=True), r["note"]] for _, r in mkt.iterrows()]
+    market_table = table(["Series", "Unit", day(date), "Δ 1d", ""], rows, right=(2, 3))
+    rows = []
+    for _, r in prem.iterrows():
+        unit = "c/lb" if r["product"] == "AUP" else "USD/t"
+        flat = r["flat_settles"]
+        rows.append([r["contract"], f"{r['month']:%b %Y}", unit, num(r["settle"], 2),
+                     num(r["change"], 2, sign=True), day(r["settled"]),
+                     (str(flat), "flag" if flat >= FLAT_SETTLES else ""), r["routes"]])
+    premium_table = table(["Contract", "Delivery", "Unit", "Settle", "Δ 1d", "Settled",
+                           "Same settle, in a row", "Routes priced on it"], rows,
+                          right=(3, 4, 6))
 
-    # flows
+    # flows check
     agree = flows.agreement(netbacks=nb.copy())
-    overall = {k: (int(agree[f"agree_{k}"].sum()), int(agree[f"agree_{k}"].count()))
-               for k in (1, 2, 3)}
-    by_origin = {o: {k: (int(g[f"agree_{k}"].sum()), int(g[f"agree_{k}"].count()))
-                     for k in (1, 2, 3)} for o, g in agree.groupby("origin")}
-    rate = {k: 100 * a / n for k, (a, n) in overall.items()}
-    w, h, left, bottom = 470, 190, 40, 30
-    scale = (h - 14 - bottom) / 60
-    svg = (f'<svg viewBox="0 0 {w} {h}" class="bars" role="img" aria-label="Agreement rate by '
-           f'lag against the 33.3% random benchmark">')
-    for pct in (0, 20, 40, 60):
-        y = h - bottom - pct * scale
-        svg += (f'<line x1="{left}" x2="{w - 10}" y1="{y:.1f}" y2="{y:.1f}" class="grid"/>'
-                f'<text x="{left - 6}" y="{y + 4:.1f}" class="axis" text-anchor="end">{pct}%'
-                f'</text>')
-    for i, k in enumerate((1, 2, 3)):
-        x, y = left + 20 + i * 110, h - bottom - rate[k] * scale
-        svg += (f'<rect x="{x}" y="{y:.1f}" width="64" height="{rate[k] * scale:.1f}" '
-                f'class="bar"/><text x="{x + 32}" y="{y - 5:.1f}" text-anchor="middle" '
-                f'class="val">{rate[k]:.1f}%</text><text x="{x + 32}" y="{h - 10}" '
-                f'text-anchor="middle" class="axis">{k} month{"s" if k > 1 else ""} later</text>')
-    y = h - bottom - 100 / 3 * scale
-    svg += (f'<line x1="{left}" x2="{w - 10}" y1="{y:.1f}" y2="{y:.1f}" class="chance"/>'
-            f'<text x="{w - 8}" y="{y - 5:.1f}" text-anchor="end" class="chance-label">'
-            f'random 33.3%</text></svg>')
-    flow_rows = ""
-    for o in ORIGINS:
-        flow_rows += f"<tr><th>{NAMES[o]}</th>" + "".join(
-            f"<td class='num'>{100 * a / n:.0f}% <span class='muted'>({a}/{n})</span></td>"
-            for a, n in (by_origin[o][k] for k in (1, 2, 3))) + "</tr>"
-    flow_rows += "<tr class='total'><th>All origins</th>" + "".join(
-        f"<td class='num'><b>{rate[k]:.1f}%</b> <span class='muted'>({a}/{n})</span></td>"
-        for k, (a, n) in overall.items()) + "</tr>"
-    edge = rate[3] - 100 / 3
-    if edge <= 0:
-        strength = "no better than"
-    elif edge < 5:
-        strength = "barely above"
-    elif edge < 15:
-        strength = "modestly above"
+    rows = []
+    for o in ORIGINS + ["all"]:
+        g = agree if o == "all" else agree[agree["origin"] == o]
+        row = [NAMES.get(o, "All origins")]
+        for k in (1, 2, 3):
+            n = int(g[f"agree_{k}"].count())
+            row.append(f"{100 * g[f'agree_{k}'].sum() / n:.0f}% <small>of {n}</small>")
+        rows.append(row)
+    flows_table = table(["Origin", "1 month later", "2 months later", "3 months later"],
+                        rows, right=(1, 2, 3))
+
+    # freshness
+    rows = []
+    for _, r in fresh.iterrows():
+        status = ("failed", "flag") if r["failed"] else (("stale", "flag") if r["stale"]
+                                                         else "ok")
+        ingested = "fixed" if pd.isna(r["ingested"]) else day(r["ingested"])
+        rows.append([r["input"], r["source"], r["latest"], status, ingested])
+    fresh_table = table(["Input", "Source", "Latest observation", "Status", "Last ingested"],
+                        rows)
+
+    if flags:
+        items = "".join(f'<li class="{kind}">{html.escape(text)}</li>' for kind, text in flags)
+        flag_block = f'<ul class="alerts">{items}</ul>'
     else:
-        strength = "well above"
-    strong, weak = [], []
-    for o in ORIGINS:
-        agreed, months = by_origin[o][3]
-        if months == 0:
-            continue
-        if 100 * agreed / months >= 45:
-            strong.append(NAMES[o])
-        if 100 * agreed / months <= 100 / 3:
-            weak.append(NAMES[o])
-    takeaway = (f"The best-netback destination took the largest gain in share {rate[1]:.1f}%, "
-                f"{rate[2]:.1f}% and {rate[3]:.1f}% of the time one, two and three months "
-                f"later: {strength} the 33.3% of a random pick ({edge:+.1f} points at three "
-                f"months, {overall[3][1]} origin-months).")
-    if strong:
-        takeaway += f" The signal holds best for {' and '.join(strong)} (45% or more at three "
-        takeaway += "months)" + ("" if weak else ".")
-    if weak:
-        names = ", ".join(weak[:-1]) + " and " + weak[-1] if len(weak) > 1 else weak[0]
-        takeaway += (" and is" if strong else " It is") + f" no better than chance for {names}."
-    latest = flows.releases().groupby("destination").agg(period=("period", "max"),
-                                                         published=("published", "max"))
-    statistics = "; ".join(f"{NAMES[d]} to {latest.loc[d, 'period']:%b %Y} (published "
-                           f"{day(latest.loc[d, 'published'], True)})" for d in DESTINATIONS)
-    scored = agree.dropna(subset="agree_3")["period"].max()
-    tonnes = f"""<div class="flows"><div>{svg}</div><div><table class="flowtab"><thead><tr>
-<th>Agreement</th><th class="num">1 month</th><th class="num">2 months</th>
-<th class="num">3 months</th></tr></thead><tbody>{flow_rows}</tbody></table></div></div>
-<p class="takeaway">{takeaway}</p>
-<ul class="method">
-<li>Each month, the destination with the highest mean netback for an origin is set against the
-destination whose share of that origin's declared imports rose the most one, two and three
-months later (src/flows.py).</li>
-<li>Sample: signals from {agree['period'].min():%b %Y} to {agree['period'].max():%b %Y}, scored to
-{scored:%b %Y} at three months. Latest statistics: {statistics}.</li>
-<li>Importers' declarations (UN Comtrade for the US and Japan, Eurostat Comext for the EU-27),
-mirror data for the origins, latest vintage on file; published with a lag of six weeks to three
-months and revised. A check of historical agreement, not a test of causality.</li></ul>"""
+        flag_block = '<p class="ok">Nothing to flag.</p>'
 
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Primary aluminium netbacks</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-  integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
-<link rel="stylesheet" href="assets/dashboard.css">
-</head><body>
-{header}
-{sources}
-<section class="summary">{alerts}{lines}</section>
+<title>Aluminium netbacks</title><style>{CSS}</style></head><body>
+<div class="head"><div><h1>Primary aluminium netbacks, {day(date)}</h1>
+<p class="muted">USD/t FOB at the origin port, over LME cash, as of the New York close.
+Previous: {day(before)}.</p></div>
+<div class="muted">Data refreshed {refreshed:%d %b %Y %H:%M} UTC ·
+<code>python src/dashboard.py</code></div></div>
 
-<section><h2>Netback by origin and destination</h2>
-<p class="sub">USD/t FOB at origin, over LME cash, {day(date)}</p>{matrix}</section>
+<h2>Check before acting</h2>{flag_block}
 
-<section><h2>Route economics and netback build-up</h2>
-<p class="sub">Open a route for its full stack. Revenue positive, costs negative; the lines add up
-to the netback. <i>As of</i> is the date of the number used, <i>last ingested</i> when its file
-last reached the repository.</p>{buildups}</section>
+<h2>Where the next tonne goes</h2>{decision_table}
+<p class="muted">Lead: best netback minus second best. Freight ±{FREIGHT_SHOCK:.0%}: the smaller
+lead of the two cases, negative if the destination changes. Midwest premium in US c/lb, for the
+origin's arrival month.</p>
 
-<section><h2>Global aluminium trade routes</h2>
-<p class="sub">The fifteen routes the model prices today, by the variant its rule selects. Hover or
-tap a route. Passages coloured by container transits against 2019 (IMF PortWatch).</p>
-<div class="filters">{checkboxes}<select id="origin-filter"><option value="">All origins</option>
-{options}</select><label><input type="checkbox" id="best-only"> Best destination only</label></div>
-<div id="map"></div>
-<div class="legend">{swatches}
-  <span><i class="ln best"></i>Best destination of the origin</span>
-  <span><i class="ln other"></i>Other destination</span>
-  <span><i class="ln dash"></i>Land leg, schematic</span>
-  <span><i class="dot ok"></i>Passage at 90%+ of 2019</span>
-  <span><i class="dot mid"></i>50-90%</span>
-  <span><i class="dot low"></i>Under 50%: Cape rule</span><span><i class="dot na"></i>No data</span>
-</div></section>
+<h2>Netback matrix</h2>{matrix}
+<p class="muted">Small: change since {day(before)}. Shaded: best destination.</p>
 
-<section><h2>Do the tonnes follow the netback?</h2>{tonnes}</section>
+<h2>Last six months</h2>{chart(nb, date)}
 
-<footer>LME official prices (Westmetall); CME premium futures settlements (TradingView); EFFR and
-EUR/USD (FRED); section 232 proclamations; CBAM certificate prices (European Commission); IMF
-PortWatch; UN Comtrade; Eurostat Comext. Every number as readable at the New York close of the
-trade date. Freight is a proxy calibrated on Drewry's WCI and held flat. Premium futures are
-settlement marks, not traded prices. Basemap: Esri Light Gray Canvas (Esri, HERE, Garmin,
-&copy; OpenStreetMap contributors).</footer>
-<script id="map-data" type="application/json">{mapdata}</script>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-  integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
-<script src="assets/dashboard.js"></script>
+<h2>Premiums priced today</h2>{premium_table}
+
+<h2>Market</h2>{market_table}
+
+<h2>Cost stack, {day(date)}</h2>{stacks}
+<p class="muted">Costs negative; each row adds up to its netback. Rotterdam takes the better of
+the duty-paid and duty-unpaid sales.</p>
+
+<h2>Do the tonnes follow the netback?</h2>{flows_table}
+<p class="muted">Share of months in which the destination whose share of imports rose most was
+the one the netback said paid most. Random: 33%.</p>
+
+<h2>Inputs</h2>{fresh_table}
 </body></html>
 """
 
@@ -668,6 +580,6 @@ if __name__ == "__main__":
     nb = sql.query("SELECT * FROM netbacks")
     (c.ROOT / "docs").mkdir(exist_ok=True)
     (c.ROOT / "docs" / "index.html").write_text(page(nb, refreshed, failed))
-    print(f"docs/index.html written: market data as of {nb['trade_date'].max():%d %b %Y}, "
+    print(f"docs/index.html written: market data as of {trade_dates(nb)[-1]:%d %b %Y}, "
           f"refreshed {refreshed:%d %b %Y %H:%M} UTC"
           + (f"; download failed for {', '.join(failed)}" if failed else ""))

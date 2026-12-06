@@ -10,7 +10,8 @@ Midwest is reached by sea through the nearer of Baltimore and New Orleans, then 
 rail; Quebec reaches it by rail alone.
 
 Freight has no free series per route. It is the Shanghai-Rotterdam lane of Drewry's World
-Container Index, per tonne and nautical mile, times the distance: an assumption, held flat.
+Container Index, per tonne and nautical mile, times the distance: an assumption, held flat. The
+lane is measured round the Cape, the way container lines have sailed it since December 2023.
 """
 
 import json
@@ -39,7 +40,7 @@ def leg(start, end, restrictions=("northwest",)):
 
 def build():
     """Every voyage, with its days at sea, its freight and its land leg."""
-    lane = leg(*c.WCI_LANE)
+    lane = leg(*c.WCI_LANE, c.CAPE_RESTRICTIONS)
     per_tonne_mile = c.WCI_USD_PER_BOX / c.TONNES_PER_BOX / lane["distance_nm"]
 
     rows = []
