@@ -23,8 +23,8 @@ def shipments():
             codes[str(c.ORIGINS[origin]["partners"][iso])] = origin  # Comtrade, M49
     df["origin"] = df["partner"].map(codes)
     df = df.dropna(subset="origin").rename(columns={"reporter": "destination"})
-    df = df.groupby(["origin", "destination", "period"], as_index=False).agg(
-        tonnes=("tonnes", "sum"), vintages=("vintages", "max"))
+    grouped = df.groupby(["origin", "destination", "period"])
+    df = pd.DataFrame({"tonnes": grouped["tonnes"].sum(), "vintages": grouped["vintages"].max()}).reset_index()
     return df.merge(releases(), on=["destination", "period"])
 
 

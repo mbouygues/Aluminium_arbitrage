@@ -671,7 +671,8 @@ if __name__ == "__main__":
     failed = []
     for folder in ["lme", "fred", "premiums", "flows"]:
         (c.DATA / folder).mkdir(parents=True, exist_ok=True)
-    for name, fetch in download.SOURCES.items():
+    for name in download.SOURCES:
+        fetch = download.SOURCES[name]
         print(f"--- {name}")
         try:
             fetch()

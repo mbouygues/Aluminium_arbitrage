@@ -114,8 +114,8 @@ def align(origin, destination, variant):
     legs = {"premium": c.PREMIUMS[destination]}
     if destination == "rotterdam":
         legs["premium_du"] = c.DUTY_UNPAID
-    for leg, product in legs.items():
-        f = futures(product).add_prefix(f"{leg}_").sort_values(f"{leg}_settle_utc")
+    for leg in legs:
+        f = futures(legs[leg]).add_prefix(f"{leg}_").sort_values(f"{leg}_settle_utc")
         df = pd.merge_asof(df, f, left_on="asof_utc", right_on=f"{leg}_settle_utc",
                            left_by="delivery_month", right_by=f"{leg}_delivery_month",
                            direction="backward", tolerance=pd.Timedelta(c.TOLERANCE))

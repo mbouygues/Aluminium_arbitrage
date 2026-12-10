@@ -121,7 +121,8 @@ def build():
     with duckdb.connect(c.DB) as con:
         prices(con)
         flows(con)
-        for file, table in HAND.items():
+        for file in HAND:
+            table = HAND[file]
             con.execute(f"CREATE OR REPLACE TABLE {table} AS "
                         f"SELECT *, ? AS ingested_at FROM read_csv('{c.DATA / file}')",
                         [stamp(c.DATA / file)])
