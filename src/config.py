@@ -1,7 +1,3 @@
-"""Paths, when each number becomes readable, the LME prompt-date rules, the five origins and three
-destinations, and every physical, financial and regulatory assumption behind the netback, each
-with its unit and its source."""
-
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,16 +11,18 @@ SAMPLE_START = "2016-04-01"
 FLOWS_START = "2016-01"
 
 # publication times, local clock, converted to UTC
-CLOSE = {"cash": ("Europe/London", "13:30:00"),
-         "three_month": ("Europe/London", "13:30:00"),
-         "rate": ("America/New_York", "09:00:00"),      # next business day
-         "eurusd": ("America/New_York", "16:15:00"),    # H.10, weekly, Monday
-         "AUP": ("America/New_York", "13:30:00"),
-         "EDP": ("America/New_York", "13:30:00"),
-         "AEP": ("America/New_York", "13:30:00"),
-         "MJP": ("America/New_York", "13:30:00")}
+CLOSE_TZ = {"cash": "Europe/London", "three_month": "Europe/London",
+            "rate": "America/New_York", "eurusd": "America/New_York",
+            "AUP": "America/New_York", "EDP": "America/New_York",
+            "AEP": "America/New_York", "MJP": "America/New_York"}
+CLOSE_TIME = {"cash": "13:30:00", "three_month": "13:30:00",
+              "rate": "09:00:00",      # next business day
+              "eurusd": "16:15:00",    # H.10, weekly, Monday
+              "AUP": "13:30:00", "EDP": "13:30:00", "AEP": "13:30:00", "MJP": "13:30:00"}
 
-ASOF = ("America/New_York", "17:00:00")  # each row is anchored at the NY close
+# each row is anchored at the NY close
+ASOF_TZ = "America/New_York"
+ASOF_TIME = "17:00:00"
 
 TOLERANCE = "5D"
 
@@ -49,34 +47,44 @@ INSURANCE_RATE = 0.001
 
 # cbam: default emissions tCO2e/t, IR (EU) 2025/2621 as corrected by 2026/1740; eu_free: EEA or CETA
 ORIGINS = {
-    "quebec": {"port": (-66.361, 50.203), "tariff": "canada", "eu_free": True, "cbam": 1.960,
+    "quebec": {"lon": -66.361, "lat": 50.203, "tariff": "canada", "eu_free": True, "cbam": 1.960,
                "partners": {"CA": 124}},       # Sept-Iles
-    "iceland": {"port": (-21.789, 64.351), "tariff": "other", "eu_free": True, "cbam": 0.0,
+    "iceland": {"lon": -21.789, "lat": 64.351, "tariff": "other", "eu_free": True, "cbam": 0.0,
                 "partners": {"IS": 352}},      # Grundartangi
-    "gulf": {"port": (56.347, 25.362), "tariff": "uae", "eu_free": False, "cbam": 1.870,
+    "gulf": {"lon": 56.347, "lat": 25.362, "tariff": "uae", "eu_free": False, "cbam": 1.870,
              "partners": {"AE": 784, "OM": 512}},  # Khor Fakkan
-    "india": {"port": (86.667, 20.250), "tariff": "other", "eu_free": False, "cbam": 1.870,
+    "india": {"lon": 86.667, "lat": 20.250, "tariff": "other", "eu_free": False, "cbam": 1.870,
               "partners": {"IN": 699}},        # Paradip
-    "malaysia": {"port": (113.030, 3.175), "tariff": "other", "eu_free": False, "cbam": 1.700,
+    "malaysia": {"lon": 113.030, "lat": 3.175, "tariff": "other", "eu_free": False, "cbam": 1.700,
                  "partners": {"MY": 458}},     # Bintulu
 }
-DESTINATIONS = {"midwest": [(-76.596, 39.281), (-90.063, 29.950)],  # Baltimore, New Orleans
-                "rotterdam": [(4.442, 51.904)],
-                "japan": [(139.635, 35.458)]}                       # Yokohama
+PORTS = {"baltimore": {"lon": -76.596, "lat": 39.281},
+         "new_orleans": {"lon": -90.063, "lat": 29.950},
+         "rotterdam": {"lon": 4.442, "lat": 51.904},
+         "yokohama": {"lon": 139.635, "lat": 35.458},
+         "shanghai": {"lon": 121.90, "lat": 30.60}}  # Yangshan
+DESTINATIONS = {"midwest": ["baltimore", "new_orleans"],
+                "rotterdam": ["rotterdam"],
+                "japan": ["yokohama"]}
+OPEN_SEA = ["northwest"]  # no Northwest Passage
 CAPE_RESTRICTIONS = ["northwest", "suez", "babalmandab"]
 
 SPEED_KNOTS = 14
 PORT_DAYS = 10
-# assumed, USD/t and days
-QUEBEC_LAND = (80, 7)
-US_PORT_LAND = (40, 10)
+# assumed
+QUEBEC_LAND_USD = 80
+QUEBEC_LAND_DAYS = 7
+US_PORT_LAND_USD = 40
+US_PORT_LAND_DAYS = 10
 HANDLING_ROTTERDAM = 20  # USD/t, assumed
 
 # Drewry WCI Shanghai-Rotterdam, per mile round the Cape, held flat
 WCI_USD_PER_BOX = 3504
 WCI_DATE = "2026-11-12"
-WCI_LANE = [(121.90, 30.60), (4.442, 51.904)]  # Yangshan, Rotterdam
+WCI_FROM = "shanghai"
+WCI_TO = "rotterdam"
 TONNES_PER_BOX = 22.5
+TEU_PER_BOX = 2  # war surcharges are quoted per TEU, the WCI per 40-foot box
 
 # detour when Bab el-Mandeb container transits < 50% of 2019 (PortWatch)
 CAPE_THRESHOLD = 0.5
@@ -85,7 +93,8 @@ PASSAGES = {"suez": "Suez Canal", "babalmandab": "Bab el-Mandeb Strait",
             "malacca": "Malacca Strait", "panama": "Panama Canal",
             "gibraltar": "Gibraltar Strait", "south_africa": "Cape of Good Hope"}
 # released Tuesdays 9:00 NY, week to the Sunday before
-PORTWATCH_RELEASE = ("America/New_York", "09:00:00")
+PORTWATCH_TZ = "America/New_York"
+PORTWATCH_TIME = "09:00:00"
 PORTWATCH_TOLERANCE = "14D"
 
 COMEXT_LAG_DAYS = 46  # Sep 2026 was out on 13 Nov
@@ -109,5 +118,3 @@ DISCHARGE_RATE = 4_000  # t/day
 TURN_HOURS = 12
 DEMURRAGE_USD = 20_000  # Baltic Supramax ~23,000/day, Nov 2026
 DESPATCH_USD = 10_000
-
-MIDWEST_POINT = (-87.63, 41.88)  # Chicago, map only

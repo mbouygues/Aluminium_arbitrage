@@ -1,22 +1,3 @@
-"""Fetch the raw files into data/. LME official prices come from Westmetall's public tables, one
-html page per year; the federal funds rate and the euro from FRED; the four CME premium futures
-from TradingView, one file per contract, which needs tvDatafeed; monthly imports and exports of
-unwrought aluminium (HS 7601) from UN Comtrade and Eurostat Comext. The files are committed, so
-the repo never has to run this.
-
-Price files only grow: a rerun adds the dates printed since the last one and rewrites nothing.
-Trade files only grow too, but a month the source republishes comes back as new rows next to the
-old ones: every vintage downloaded is kept. data/press, data/policy, data/freight and
-data/portwatch are typed or downloaded by hand and are not fetched.
-
-    python -m src.download                 # everything
-    python -m src.download lme premiums    # only these
-
-Requests go through curl rather than urllib: FRED sits behind a CDN that hangs up on Python's
-TLS handshake, while curl on the same URL answers in half a second. Comtrade needs no key; with
-one in the environment variable COMTRADE_KEY it serves the same data faster.
-"""
-
 import io
 import json
 import os
@@ -36,16 +17,17 @@ WESTMETALL = "https://www.westmetall.com/en/markdaten.php?action=table&field=LME
 FIRST_YEAR = 2008
 ROW = (r'<td >(\d+\. \w+ \d{4})</td>\s*<td >(.*?)</td>\s*<td >(.*?)</td>\s*'
        r'<td class="last">(.*?)</td>')
-FRED = {"effr": ("EFFR", "rate"), "eurusd": ("DEXUSEU", "eurusd")}
+FRED_SERIES = {"effr": "EFFR", "eurusd": "DEXUSEU"}
+FRED_COLUMN = {"effr": "rate", "eurusd": "eurusd"}
 
 FIRST_CONTRACT = "2016-01"
 MONTHS_AHEAD = 4
 BARS = 100
 
 # Canada's exports from 2024 only, for Quebec's 2025 episode
-COMTRADE = {(842, "M"): ("comtrade_us_imports", c.FLOWS_START),
-            (392, "M"): ("comtrade_japan_imports", c.FLOWS_START),
-            (124, "X"): ("comtrade_canada_exports", "2024-01")}
+COMTRADE = [{"reporter": 842, "flow": "M", "file": "comtrade_us_imports", "first": c.FLOWS_START},
+            {"reporter": 392, "flow": "M", "file": "comtrade_japan_imports", "first": c.FLOWS_START},
+            {"reporter": 124, "flow": "X", "file": "comtrade_canada_exports", "first": "2024-01"}]
 AVAILABILITY = "https://comtradeapi.un.org/public/v1/getDA/C/M/HS?reporterCode="
 COMEXT = ("https://ec.europa.eu/eurostat/api/comext/dissemination/sdmx/2.1/data/DS-045409/"
           "M.EU27_2020.IS+CA+AE+OM+IN+MY.7601.1.QUANTITY_IN_100KG?format=SDMX-CSV&startPeriod=")
@@ -56,9 +38,7 @@ def get(url):
 
 
 def save(new, path):
-    """Append the new dates to the file. A date already on file keeps its first print: an
-    official price, a settle or a published rate is not meant to change, so a difference is
-    reported and not written."""
+    """Append the new dates to the file; a date already on file keeps its first print."""
     if path.exists():
         old = pd.read_csv(path, index_col="date", parse_dates=True)
         again = new.reindex(old.index)
@@ -72,8 +52,7 @@ def save(new, path):
 
 
 def append(new, path, key):
-    """Append the rows of a trade download that the file does not hold yet: new months, and the
-    months the source has republished since. Nothing on file is rewritten."""
+    """Append the new months and the republished ones; nothing on file is rewritten."""
     if path.exists():
         old = pd.read_csv(path, dtype=str)
         seen = pd.MultiIndex.from_frame(old[key])
@@ -83,8 +62,7 @@ def append(new, path, key):
 
 
 def lme():
-    """Cash settlement and three-month official prices in USD/t and the LME stock in tonnes, as
-    Westmetall prints them. Only the years from the last date on file are asked for again."""
+    """LME cash and three-month official prices, USD/t, and stock, t, from Westmetall."""
     path = c.DATA / "lme" / "aluminium.csv"
     first = int(pd.read_csv(path)["date"].max()[:4]) if path.exists() else FIRST_YEAR
     rows = []
@@ -101,19 +79,17 @@ def lme():
 
 
 def fred():
-    """The effective federal funds rate in % a year, and the dollar price of a euro, on the days
-    each is printed."""
-    for name, (series, column) in FRED.items():
-        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}"
+    """EFFR, % a year, and the dollar price of a euro."""
+    for name in FRED_SERIES:
+        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={FRED_SERIES[name]}"
         df = pd.read_csv(io.BytesIO(get(url)), na_values=".")
-        df.columns = ["date", column]
+        df.columns = ["date", FRED_COLUMN[name]]
         df["date"] = pd.to_datetime(df["date"])
         save(df.dropna().set_index("date"), c.DATA / "fred" / f"{name}.csv")
 
 
 def premiums():
-    """Daily settles of the four premium futures, one file per contract month. A contract that
-    has expired and is already on file is not asked for again."""
+    """Daily settles of the premium futures, one file per contract; expired ones are not refetched."""
     os.environ["TZ"] = "UTC"  # tvDatafeed stamps in local time
     time.tzset()
     tv = TvDatafeed()
@@ -141,12 +117,14 @@ def premiums():
 
 
 def comtrade():
-    """One reporter's trade in HS 7601 with every partner, a month per call, kept with the dates
-    Comtrade first and last released that month. A month already on file in its latest release
-    is not asked for again, so a run the quota stops is finished by the next one. Without a key
-    the quota is about a hundred calls an hour."""
+    """Each reporter's HS 7601 trade with every partner, a month per call, with its release dates."""
+    # a month on file in its latest release is skipped: a run the quota stops is finished later
     key = os.environ.get("COMTRADE_KEY")
-    for (reporter, flow), (name, first) in COMTRADE.items():
+    for item in COMTRADE:
+        reporter = item["reporter"]
+        flow = item["flow"]
+        name = item["file"]
+        first = item["first"]
         path = c.DATA / "flows" / f"{name}.csv"
         answer = json.loads(get(AVAILABILITY + str(reporter)))
         if "data" not in answer:  # out of quota
@@ -157,9 +135,9 @@ def comtrade():
         on_file = set()
         if path.exists():
             old = pd.read_csv(path, dtype=str)
-            on_file = set(zip(old["period"], old["lastReleased"]))
+            on_file = set(old["period"] + "|" + old["lastReleased"])
         for _, month in releases.sort_values("period").iterrows():
-            if (str(month["period"]), month["lastReleased"]) in on_file:
+            if f"{month['period']}|{month['lastReleased']}" in on_file:
                 continue
             args = dict(typeCode="C", freqCode="M", clCode="HS", period=str(month["period"]),
                         reporterCode=str(reporter), cmdCode="7601", flowCode=flow,
@@ -182,8 +160,7 @@ def comtrade():
 
 
 def comext():
-    """EU-27 imports of HS 7601 from each origin, as Eurostat publishes them, with the date it
-    last updated the series."""
+    """EU-27 imports of HS 7601 from each origin, as Eurostat publishes them."""
     df = pd.read_csv(io.BytesIO(get(COMEXT + c.FLOWS_START)))
     df["downloaded"] = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M:%S")
     append(df, c.DATA / "flows" / "comext_eu_imports.csv", ["partner", "TIME_PERIOD", "OBS_VALUE"])

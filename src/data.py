@@ -1,39 +1,13 @@
-"""From the DuckDB views to one point-in-time frame per route, a row per LME trade date.
-
-    python -m src.data                    ->  tables routes and panel: one row per route and
-                                              trade date, every number a trader could read at
-                                              that day's New York close
-    dataset("gulf", "rotterdam", "direct") ->  the stored panel of one route, as a frame
-
-Every number carries two stamps. Its date is the day on the file; its _utc stamp is the instant
-it became readable, the source's local publication time converted to UTC, so that London and
-New York prints sit on one clock. A row is anchored at asof_utc, the New York close. The two LME
-official prices are one print and both come from the row's own trade date. Every other leg
-joins with merge_asof backward on these instants: the latest number already published, never
-one that came after the anchor. A price leg older than the tolerance drops the row rather than
-being carried on.
-
-The metal is sold on the premium of the month it arrives: each premium leg is the contract of
-the arrival month, trade date plus the days in port, at sea and on land. The rules that are not
-prices join on dates. A section 232 rate applies if it was proclaimed by the trade date and is in force
-on the arrival date. A war surcharge applies from its effective date, a CBAM price from the day
-the Commission publishes it. PortWatch publishes a week of transits every Tuesday: a day's count
-is readable from the Tuesday after its week.
-
-days is the time between the LME cash and three-month prompts: the curve cost of a voyage is the
-cash to three-month spread, per day of that time, times the days the metal travels.
-"""
-
 import numpy as np
 import pandas as pd
 
 from src import config as c, routes, sql
 
 
-def to_utc(dates, market):
-    """The local wall-clock time of a market on each date, as a UTC instant."""
-    tz, time = market
-    return (dates + pd.Timedelta(time)).dt.tz_localize(tz).dt.tz_convert("UTC")
+def to_utc(dates, tz, time):
+    """The local wall-clock time on each date, as a UTC instant."""
+    local = dates + pd.Timedelta(time)
+    return local.dt.tz_localize(tz).dt.tz_convert("UTC")
 
 
 def series(name):
@@ -47,7 +21,7 @@ def series(name):
     if name == "eurusd":
         # H.10 is weekly: published the Monday after
         published = published + pd.offsets.Week(weekday=0)
-    df[f"{name}_utc"] = to_utc(published, c.CLOSE[name])
+    df[f"{name}_utc"] = to_utc(published, c.CLOSE_TZ[name], c.CLOSE_TIME[name])
     return df
 
 
@@ -55,7 +29,7 @@ def futures(product):
     """One premium's settles, every contract, stamped with the instant each became readable."""
     df = sql.query(f"SELECT contract, delivery_month, trade_date, settle FROM futures "
                    f"WHERE product = '{product}' ORDER BY delivery_month, trade_date")
-    df["settle_utc"] = to_utc(df["trade_date"], c.CLOSE[product])
+    df["settle_utc"] = to_utc(df["trade_date"], c.CLOSE_TZ[product], c.CLOSE_TIME[product])
     return df
 
 
@@ -83,15 +57,14 @@ def prompts(trade_date, business_days):
 
 
 def market():
-    """Each LME trade date as of the New York close: the two official prices and their prompt
-    dates, and the latest funding rate and euro already published."""
+    """Each LME trade date at the New York close: official prices, prompts, rate and euro."""
     cash = series("cash")
     three_month = series("three_month")
 
     df = cash.merge(three_month, left_on="cash_date", right_on="three_month_date")
     df = df.rename(columns={"cash_date": "trade_date", "cash_utc": "price_utc"})
     df = df[["trade_date", "cash", "three_month", "price_utc"]]
-    df["asof_utc"] = to_utc(df["trade_date"], c.ASOF)
+    df["asof_utc"] = to_utc(df["trade_date"], c.ASOF_TZ, c.ASOF_TIME)
     df["cash_prompt"], df["prompt"] = prompts(df["trade_date"], cash["cash_date"])
     df["days"] = (df["prompt"] - df["cash_prompt"]).dt.days
     df = df[df["trade_date"] >= c.SAMPLE_START]
@@ -103,8 +76,7 @@ def market():
 
 
 def traffic():
-    """Container-ship transits at each passage a route can take, averaged over a week and divided
-    by their 2019 average, with the instant PortWatch published them."""
+    """Weekly container transits at each passage over their 2019 mean, with the release instant."""
     df = sql.query(f"SELECT date, portname, {c.TRANSITS} AS transits FROM transits "
                    f"WHERE portname IN {tuple(c.PASSAGES.values())}")
     df["date"] = pd.to_datetime(df["date"])
@@ -114,24 +86,23 @@ def traffic():
     share["published"] = share.index + pd.to_timedelta(8 - share.index.dayofweek, unit="D")
     share = share.reset_index().melt(id_vars=["date", "published"], var_name="portname",
                                      value_name="share")
-    share["published_utc"] = to_utc(share["published"], c.PORTWATCH_RELEASE)
+    share["published_utc"] = to_utc(share["published"], c.PORTWATCH_TZ, c.PORTWATCH_TIME)
     return share.sort_values(["published_utc", "date"])
 
 
 def tariff(df, group):
-    """The section 232 rate on each row: the latest change proclaimed by the trade date that is
-    in force on the arrival date. The changes are in the same order by either date."""
+    """Section 232 rate: the latest change signed by the trade date and in force on arrival."""
     t = sql.query(f"SELECT signed, effective, rate FROM tariffs "
                   f"WHERE origin_group = '{group}' ORDER BY signed").reset_index()
-    known = pd.merge_asof(df, t[["signed", "index"]], left_on="trade_date", right_on="signed")
+    known = pd.merge_asof(df, t[["signed", "index"]], left_on="trade_date", right_on="signed",
+                          direction="backward")
     in_force = pd.merge_asof(df, t[["effective", "index"]], left_on="arrival",
-                             right_on="effective")
+                             right_on="effective", direction="backward")
     return t.loc[np.minimum(known["index"], in_force["index"]), "rate"].to_numpy()
 
 
 def align(origin, destination, variant):
-    """One route on each trade date as of the New York close: LME, funding and euro, the
-    premium of the arrival month, and the duties, surcharges and traffic known that day."""
+    """One route on each trade date, everything as readable at the New York close."""
     r = sql.query(f"SELECT * FROM routes WHERE origin = '{origin}' "
                   f"AND destination = '{destination}' AND variant = '{variant}'").iloc[0]
     df = market()
@@ -156,20 +127,25 @@ def align(origin, destination, variant):
     cbam = sql.query("SELECT published AS cbam_published, eur_per_tco2 AS cbam_price "
                      "FROM cbam_price ORDER BY published")
     df = pd.merge_asof(df, cbam, left_on="trade_date", right_on="cbam_published",
-                       tolerance=pd.Timedelta(c.CBAM_TOLERANCE))
-    # war surcharges, USD per box
+                       direction="backward", tolerance=pd.Timedelta(c.CBAM_TOLERANCE))
+    # war surcharges, USD per TEU
     war = sql.query("SELECT effective, area, usd_per_teu FROM war_surcharges ORDER BY effective")
-    for area, applies in (("gulf", origin == "gulf"), ("red_sea", "babalmandab" in r["passages"])):
+    applies = {"gulf": origin == "gulf", "red_sea": "babalmandab" in r["passages"]}
+    for area in applies:
         w = war[war["area"] == area].drop(columns="area")
-        df = pd.merge_asof(df, w.rename(columns={"usd_per_teu": f"war_{area}"}),
-                           left_on="trade_date", right_on="effective").drop(columns="effective")
-        df[f"war_{area}"] = df[f"war_{area}"] * applies
+        w = w.rename(columns={"usd_per_teu": f"war_{area}"})
+        df = pd.merge_asof(df, w, left_on="trade_date", right_on="effective", direction="backward")
+        df = df.drop(columns="effective")
+        df[f"war_{area}"] = df[f"war_{area}"] * applies[area]
 
     # traffic vs 2019: the route takes its worst passage
     share = traffic()
-    names = [c.PASSAGES[p] for p in r["passages"].split(",") if p in c.PASSAGES]
+    names = []
+    for passage in r["passages"].split(","):
+        if passage in c.PASSAGES:
+            names.append(c.PASSAGES[passage])
     shares = pd.DataFrame(index=df.index)
-    for name in set(names) | {c.PASSAGES["babalmandab"]}:
+    for name in names + [c.PASSAGES["babalmandab"]]:
         s = share.loc[share["portname"] == name, ["published_utc", "share"]]
         joined = pd.merge_asof(df[["asof_utc"]], s, left_on="asof_utc", right_on="published_utc",
                                direction="backward",
@@ -185,8 +161,7 @@ def align(origin, destination, variant):
 
 
 def dataset(origin, destination, variant):
-    """The stored panel of one route, indexed by trade date. Only Rotterdam has a duty-unpaid
-    leg."""
+    """The stored panel of one route; only Rotterdam keeps the duty-unpaid leg."""
     df = sql.query(f"SELECT * EXCLUDE (origin, destination, variant) FROM panel "
                    f"WHERE origin = '{origin}' AND destination = '{destination}' "
                    f"AND variant = '{variant}' ORDER BY trade_date")
@@ -196,7 +171,6 @@ def dataset(origin, destination, variant):
 
 
 def build():
-    """Compute the routes, align every route and store both as tables."""
     sql.write("routes", routes.build())
     frames = []
     for _, r in sql.query("SELECT origin, destination, variant FROM routes").iterrows():

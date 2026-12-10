@@ -1,25 +1,3 @@
-"""Load the raw files into data/aluminium_arbitrage.duckdb, and read it back.
-
-    python -m src.sql
-
-Two layers. raw_prices holds the price files as they are, in long form: one row per file, series
-and date, stamped with ingested_at, the time the file was last downloaded. Loading is idempotent:
-the primary key is the file, the series and the date, a row already there is left alone, so
-running it twice adds nothing and a number keeps its first print. raw_flows does the same for the
-trade statistics, except that a month the source republishes is a new row: its key carries the
-release, so every vintage downloaded is kept next to the ones before.
-
-The clean layer is views on the raw tables, so it cannot drift from them. prices is the LME,
-the funding rate and the euro, each with its unit. futures is the premium contracts: the
-contract is the file name, product, month code and year, so AUPZ2026.csv is December 2026 Midwest.
-flows is the latest vintage of each month's trade, with the date it was first released. Each
-keeps the date on the file; when a number became readable is data.py's business.
-
-The files typed or downloaded by hand (tariffs, CBAM prices, war surcharges, press premiums,
-PortWatch transits) are republished whole, so each replaces its table at each load, which is
-idempotent too.
-"""
-
 from datetime import datetime, timezone
 
 import duckdb

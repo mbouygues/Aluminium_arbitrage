@@ -1,7 +1,4 @@
-"""The page's numbers checked against the model, on the database as it stands.
-
-    python -m pytest tests
-"""
+# python -m pytest tests: the page's numbers checked against the model
 
 import re
 import sys
@@ -15,7 +12,8 @@ from src import config as c, dashboard, data, flows, netback, sql  # noqa: E402
 
 NB = sql.query("SELECT * FROM netbacks")
 DATES = dashboard.trade_dates(NB)
-DATE, BEFORE = DATES[-1], DATES[-2]
+DATE = DATES[-1]
+BEFORE = DATES[-2]
 DEC = dashboard.decision(NB, DATE, BEFORE)
 PREM = dashboard.premiums(NB, DATE, BEFORE)
 REFRESHED = pd.Timestamp("2026-12-05 09:00", tz="UTC")
@@ -50,13 +48,20 @@ def test_best_since_is_the_first_date_of_the_current_run():
 
 def test_freight_shock_moves_each_netback_by_its_freight():
     # one dollar of freight costs one dollar, except in the Midwest where the duty takes t/(1+t)
-    base = NB[NB["trade_date"] == DATE].set_index(["origin", "destination"])
-    dear = netback.table(freight_scale=1.3)
-    dear = dear[dear["trade_date"] == DATE].set_index(["origin", "destination"])
-    for (o, d), r in base.iterrows():
-        t = data.dataset(o, d, r["variant"]).loc[DATE, "us_tariff"] if d == "midwest" else 0
+    base = NB[NB["trade_date"] == DATE]
+    p = dict(netback.DEFAULTS)
+    p["freight_scale"] = 1.3
+    dear = netback.table(p)
+    dear = dear[dear["trade_date"] == DATE]
+    for _, r in base.iterrows():
+        o = r["origin"]
+        d = r["destination"]
+        t = 0
+        if d == "midwest":
+            t = data.dataset(o, d, r["variant"]).loc[DATE, "us_tariff"]
         expected = r["netback"] - 0.3 * r["freight_sea"] / (1 + t)
-        assert abs(dear.loc[(o, d), "netback"] - expected) < 1e-6
+        new = dear[(dear["origin"] == o) & (dear["destination"] == d)]["netback"].iloc[0]
+        assert abs(new - expected) < 1e-6
 
 
 def test_tipping_points_are_the_model_s():
@@ -114,6 +119,7 @@ def test_page_is_one_static_file():
 
 
 def test_routes_without_traffic_data_are_flagged():
-    for o, d in dashboard.blind(NB, DATE):
+    for route_key in dashboard.blind(NB, DATE):
+        o, d = route_key.split()
         assert pd.isna(data.dataset(o, d, "direct").loc[DATE, "bab_el_mandeb"])
         assert f"{dashboard.NAMES[o]} {dashboard.NAMES[d]}" in HTML
